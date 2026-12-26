@@ -1,0 +1,6 @@
+{
+  "name": "Voidcam",
+  "description": "Aplikasi kamera mobile-first dengan zoom optik & geser kustom, dukungan impor LUT .cube real-time, Foto Live yang diperhalus, mode Potret, dan galeri media penuh.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
