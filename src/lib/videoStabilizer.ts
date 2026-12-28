@@ -111,17 +111,22 @@ export async function stabilizeVideoBlob(
     });
 
     const duration = Number.isFinite(video.duration) && video.duration > 0.2 ? video.duration : 2;
-    const outW = Math.min(1280, Math.max(320, video.videoWidth || 720));
-    const outH = Math.round((outW * (video.videoHeight || 1280)) / Math.max(1, video.videoWidth || 720));
+    const outW = Math.max(320, Math.min(1080, video.videoWidth || 720) & ~1);
+    const outH = Math.max(
+      180,
+      Math.round((outW * (video.videoHeight || 1280)) / Math.max(1, video.videoWidth || 720)) & ~1
+    );
 
     const outCanvas = document.createElement('canvas');
     outCanvas.width = outW;
     outCanvas.height = outH;
-    const octx = outCanvas.getContext('2d');
+    const octx = outCanvas.getContext('2d', { alpha: false });
     if (!octx) throw new Error('canvas_unavailable');
+    octx.imageSmoothingEnabled = true;
+    octx.imageSmoothingQuality = 'medium';
 
-    const probeW = 96;
-    const probeH = Math.max(54, Math.round((probeW * outH) / outW));
+    const probeW = 64;
+    const probeH = Math.max(36, Math.round((probeW * outH) / outW));
     const probe = document.createElement('canvas');
     probe.width = probeW;
     probe.height = probeH;
@@ -130,10 +135,10 @@ export async function stabilizeVideoBlob(
 
     const strengthCfg =
       strength === 'extra'
-        ? { zoom: 1.24, maxShift: 10, damping: 0.78, gain: 0.88 }
+        ? { zoom: 1.24, maxShift: 7, damping: 0.78, gain: 0.88 }
         : strength === 'soft'
-          ? { zoom: 1.1, maxShift: 6, damping: 0.65, gain: 0.6 }
-          : { zoom: 1.16, maxShift: 8, damping: 0.74, gain: 0.76 };
+          ? { zoom: 1.1, maxShift: 4, damping: 0.65, gain: 0.6 }
+          : { zoom: 1.16, maxShift: 6, damping: 0.74, gain: 0.76 };
 
     const readLum = (): Uint8Array => {
       pctx.drawImage(video, 0, 0, probeW, probeH);
@@ -145,25 +150,35 @@ export async function stabilizeVideoBlob(
       return lum;
     };
 
-    const mimeType = pickSupportedVideoMimeType();
+    const mimeType = pickSupportedVideoMimeType(false);
     const stream = outCanvas.captureStream(30);
-    const recorder = new MediaRecorder(stream, {
-      mimeType,
-      videoBitsPerSecond: 7_500_000,
-    });
+    let recorder: MediaRecorder;
+    try {
+      recorder = new MediaRecorder(stream, {
+        mimeType,
+        videoBitsPerSecond: 4_200_000,
+      });
+    } catch {
+      recorder = new MediaRecorder(stream);
+    }
+    let resolvedMime = recorder.mimeType || mimeType;
     const chunks: BlobPart[] = [];
     recorder.ondataavailable = (e) => {
       if (e.data && e.data.size > 0) chunks.push(e.data);
     };
 
     const stopped = new Promise<Blob>((resolve) => {
-      recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType }));
+      recorder.onstop = () => {
+        resolvedMime = recorder.mimeType || mimeType;
+        resolve(new Blob(chunks, { type: resolvedMime }));
+      };
     });
 
     const maxPxOffX = ((outW * (strengthCfg.zoom - 1)) / 2) * 0.92;
     const maxPxOffY = ((outH * (strengthCfg.zoom - 1)) / 2) * 0.92;
 
     let prevLum: Uint8Array | null = null;
+    let lastVidTime = -1;
     let compX = 0;
     let compY = 0;
     let finished = false;
@@ -171,7 +186,8 @@ export async function stabilizeVideoBlob(
 
     const renderLoop = () => {
       if (finished) return;
-      if (video.readyState >= 2) {
+      if (video.readyState >= 2 && video.currentTime !== lastVidTime) {
+        lastVidTime = video.currentTime;
         const currLum = readLum();
         if (prevLum) {
           const { dx, dy } = estimateMotion(prevLum, currLum, probeW, probeH, strengthCfg.maxShift);
@@ -206,7 +222,7 @@ export async function stabilizeVideoBlob(
     };
 
     video.currentTime = 0;
-    recorder.start(100);
+    recorder.start(400);
     await video.play();
     rafId = requestAnimationFrame(renderLoop);
 
@@ -233,7 +249,7 @@ export async function stabilizeVideoBlob(
 
     return {
       blob,
-      mimeType,
+      mimeType: resolvedMime,
       width: outW,
       height: outH,
       durationSec: duration,

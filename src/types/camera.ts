@@ -43,7 +43,7 @@ export type PortraitLightMode =
 export type PhotoResolution = '12 MP' | '24 MP' | '48 MP';
 export type VideoResSize = '1080p' | '2K' | '4K' | '8K';
 export type VideoFps = 24 | 30 | 60;
-export type LiveDuration = 1.2 | 1.8 | 2.4;
+export type LiveDuration = 1.2 | 1.8 | 2.0 | 2.4 | 3.0 | 4.0 | 5.0 | 6.0;
 
 export type WatermarkTemplateId =
   | 'editorial'
@@ -113,11 +113,16 @@ export interface CameraSettings {
   videoFps: VideoFps;
   stabilizerMode: StabilizerMode;
   flashMode: FlashMode;
+  flashBrightness: number; // 10 to 100
+  flashSpeed: number; // 0.4 (slow) to 3.0 (fast)
   timerSec: 0 | 3 | 10;
   livePhoto: boolean;
+  livePhotoSound: boolean;
+  autoSaveToGallery: boolean;
   liveDuration: LiveDuration;
   hdrPlus: boolean;
   aiHdrBoost: boolean;
+  iphone18Hdr: boolean;
   highlightDim: number; // 0 to 100
   sharpness: number; // 0 to 100
   logProfile: boolean;
@@ -131,14 +136,21 @@ export interface CameraSettings {
   watermarkShowDay: boolean;
   watermarkCustomLocation: string;
   watermarkGlassAlpha: number;
+  watermarkScale: number; // 50 to 200 (%)
+  mirrorSelfie: boolean;
+  burstCount: 1 | 3 | 5;
+  aeLock: boolean;
+  focusPeaking: boolean;
+  activeXpanFilterId: string;
   volumeShutter: boolean;
+  showSideShutter: boolean;
   gridMode: GridMode;
   showLevel: boolean;
   levelPrecisionDeg: number;
   shutterSound: boolean;
   accentTheme: AccentThemeId;
-  glassOpacity: number; // 0.06 to 0.82
-  glassBlur: number; // 8 to 48 px
+  glassOpacity: number; // 0.04 to 0.88
+  glassBlur: number; // 4 to 48 px
   zoomSmoothness: number; // 0 to 100
   viewfinderStyle: 'minimal' | 'pro' | 'cinema';
   customZoomPresets: number[];
@@ -276,13 +288,18 @@ export const DEFAULT_SETTINGS: CameraSettings = {
   videoFps: 30,
   stabilizerMode: 'off',
   flashMode: 'off',
+  flashBrightness: 75,
+  flashSpeed: 1.0,
   timerSec: 0,
   livePhoto: false,
-  liveDuration: 2.4,
-  hdrPlus: false,
-  aiHdrBoost: false,
+  livePhotoSound: true,
+  autoSaveToGallery: true,
+  liveDuration: 3.0,
+  hdrPlus: true,
+  aiHdrBoost: true,
+  iphone18Hdr: true,
   highlightDim: 0,
-  sharpness: 0,
+  sharpness: 100,
   logProfile: false,
   eisEnabled: false,
   gyroEisEnabled: false,
@@ -294,14 +311,21 @@ export const DEFAULT_SETTINGS: CameraSettings = {
   watermarkShowDay: false,
   watermarkCustomLocation: '',
   watermarkGlassAlpha: 0.28,
+  watermarkScale: 100,
+  mirrorSelfie: true,
+  burstCount: 1,
+  aeLock: false,
+  focusPeaking: false,
+  activeXpanFilterId: 'xpan_normal',
   volumeShutter: true,
+  showSideShutter: true,
   gridMode: 'off',
   showLevel: false,
   levelPrecisionDeg: 1.5,
   shutterSound: true,
-  accentTheme: 'amber',
-  glassOpacity: 0.22,
-  glassBlur: 26,
+  accentTheme: 'purple',
+  glassOpacity: 0.04,
+  glassBlur: 14,
   zoomSmoothness: 80,
   viewfinderStyle: 'minimal',
   customZoomPresets: DEFAULT_ZOOM_PRESETS,
@@ -327,7 +351,7 @@ export const DEFAULT_SETTINGS: CameraSettings = {
   cinematicFocusY: 0.48,
   tone: { ...DEFAULT_TONE },
   portraitLight: 'natural',
-  portraitAperture: 2.8,
+  portraitAperture: 12,
   matchFrameLive: true,
 };
 

@@ -10,8 +10,8 @@
   --void-accent: #f59e0b;
   --void-accent-soft: rgba(245, 158, 11, 0.24);
   --void-accent-text: #09090b;
-  --void-glass-blur: 26px;
-  --void-glass-alpha: 0.22;
+  --void-glass-blur: 14px;
+  --void-glass-alpha: 0.04;
   --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
 }
@@ -53,8 +53,8 @@
       radial-gradient(120% 85% at 15% 0%, rgba(255, 255, 255, calc(0.05 + var(--void-glass-alpha) * 0.42)) 0%, rgba(255, 255, 255, calc(var(--void-glass-alpha) * 0.14)) 42%, rgba(255, 255, 255, 0) 72%),
       radial-gradient(95% 75% at 88% 100%, rgba(165, 215, 255, calc(var(--void-glass-alpha) * 0.28)) 0%, rgba(255, 210, 150, calc(var(--void-glass-alpha) * 0.14)) 45%, rgba(255, 255, 255, 0) 75%),
       rgba(16, 18, 28, var(--void-glass-alpha));
-    backdrop-filter: blur(var(--void-glass-blur)) saturate(190%) brightness(1.06);
-    -webkit-backdrop-filter: blur(var(--void-glass-blur)) saturate(190%) brightness(1.06);
+    backdrop-filter: blur(min(var(--void-glass-blur), 14px)) saturate(122%);
+    -webkit-backdrop-filter: blur(min(var(--void-glass-blur), 14px)) saturate(122%);
     border: 1px solid rgba(255, 255, 255, calc(0.08 + var(--void-glass-alpha) * 0.46));
     box-shadow:
       inset 0 1.5px 1px rgba(255, 255, 255, calc(0.1 + var(--void-glass-alpha) * 0.56)),
@@ -132,8 +132,8 @@
         rgba(170, 220, 255, calc(var(--void-glass-alpha) * 0.18)) 100%
       ),
       rgba(16, 18, 26, calc(var(--void-glass-alpha) * 0.88));
-    backdrop-filter: blur(calc(var(--void-glass-blur) * 0.9)) saturate(185%) brightness(1.06);
-    -webkit-backdrop-filter: blur(calc(var(--void-glass-blur) * 0.9)) saturate(185%) brightness(1.06);
+    backdrop-filter: blur(min(var(--void-glass-blur), 14px)) saturate(120%);
+    -webkit-backdrop-filter: blur(min(var(--void-glass-blur), 14px)) saturate(120%);
     border: 1px solid rgba(255, 255, 255, calc(0.08 + var(--void-glass-alpha) * 0.38));
     box-shadow:
       inset 0 1px 0.75px rgba(255, 255, 255, calc(0.12 + var(--void-glass-alpha) * 0.48)),
@@ -156,8 +156,8 @@
     background:
       radial-gradient(110% 40% at 50% 0%, rgba(255, 255, 255, calc(0.06 + var(--void-glass-alpha) * 0.28)) 0%, rgba(255, 255, 255, 0.02) 55%, transparent 100%),
       rgba(12, 14, 22, calc(0.08 + var(--void-glass-alpha) * 0.88));
-    backdrop-filter: blur(var(--void-glass-blur)) saturate(195%) brightness(1.04);
-    -webkit-backdrop-filter: blur(var(--void-glass-blur)) saturate(195%) brightness(1.04);
+    backdrop-filter: blur(min(var(--void-glass-blur), 14px)) saturate(124%);
+    -webkit-backdrop-filter: blur(min(var(--void-glass-blur), 14px)) saturate(124%);
     border: 1px solid rgba(255, 255, 255, calc(0.1 + var(--void-glass-alpha) * 0.36));
     box-shadow:
       inset 0 1.5px 1px rgba(255, 255, 255, calc(0.16 + var(--void-glass-alpha) * 0.44)),
@@ -172,8 +172,8 @@
   .liquid-shutter-ring {
     background:
       radial-gradient(circle at 30% 25%, rgba(255, 255, 255, 0.44), rgba(255, 255, 255, 0.08) 65%);
-    backdrop-filter: blur(calc(var(--void-glass-blur) * 0.7)) saturate(195%);
-    -webkit-backdrop-filter: blur(calc(var(--void-glass-blur) * 0.7)) saturate(195%);
+    backdrop-filter: blur(min(calc(var(--void-glass-blur) * 0.75), 10px)) saturate(130%);
+    -webkit-backdrop-filter: blur(min(calc(var(--void-glass-blur) * 0.75), 10px)) saturate(130%);
     box-shadow:
       inset 0 1.5px 1px rgba(255, 255, 255, 0.74),
       inset 0 -1.5px 2px rgba(0, 0, 0, 0.28),
@@ -207,23 +207,43 @@
   display: none;
 }
 
-/* Tactile shutter flash */
+.no-callout {
+  -webkit-touch-callout: none;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-user-drag: none;
+}
+
+/* Hide any native Android/iOS WebView center play-button or overlay dot on live viewfinder <video> */
+.void-viewfinder-video::-webkit-media-controls,
+.void-viewfinder-video::-webkit-media-controls-enclosure,
+.void-viewfinder-video::-webkit-media-controls-panel,
+.void-viewfinder-video::-webkit-media-controls-start-playback-button,
+.void-viewfinder-video::-webkit-media-controls-overlay-play-button,
+.void-viewfinder-video::-webkit-media-controls-play-button,
+.void-viewfinder-video::-internal-media-controls-overlay-cast-button {
+  display: none !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+  -webkit-appearance: none !important;
+}
+
+/* Crisp quick shutter cue (zero blur, zero harsh yellow blink) */
 @keyframes shutterFlash {
-  0% { opacity: 0.55; }
+  0% { opacity: 0.28; }
   100% { opacity: 0; }
 }
 .animate-shutter-flash {
-  animation: shutterFlash 170ms cubic-bezier(0.16, 1, 0.3, 1) forwards;
+  background: rgba(255, 255, 255, 0.55);
+  animation: shutterFlash 120ms ease-out forwards;
 }
 
-/* Camera blink pulse during soft 1x/2x/3x Live flash */
-@keyframes cameraBlink {
-  0% { opacity: 0; }
-  30% { opacity: 0.72; }
-  100% { opacity: 0; }
-}
-.animate-camera-blink {
-  animation: cameraBlink 150ms ease-out forwards;
+/* Full warm-white screen fill flash for front cameras / devices without LED torch */
+.void-screen-flash-ring {
+  pointer-events: none;
+  background: radial-gradient(circle at 50% 45%, rgba(255, 250, 240, 0.72) 0%, rgba(255, 248, 234, 0.96) 72%, rgba(255, 252, 245, 1) 100%);
+  box-shadow: inset 0 0 0 40px rgba(255, 250, 238, 1);
+  transition: opacity 110ms ease-out;
 }
 
 /* Focus reticle snap */
@@ -319,8 +339,8 @@
 .void-lite .liquid-glass-subtle,
 .void-lite .liquid-glass-sheet,
 .void-lite .liquid-shutter-ring {
-  backdrop-filter: blur(var(--void-glass-blur)) !important;
-  -webkit-backdrop-filter: blur(var(--void-glass-blur)) !important;
+  backdrop-filter: blur(min(var(--void-glass-blur), 8px)) !important;
+  -webkit-backdrop-filter: blur(min(var(--void-glass-blur), 8px)) !important;
   background: rgba(16, 18, 28, var(--void-glass-alpha)) !important;
   box-shadow:
     inset 0 1px 0 rgba(255, 255, 255, calc(0.08 + var(--void-glass-alpha) * 0.3)),
@@ -397,13 +417,69 @@ input[type="range"].void-slider::-moz-range-thumb {
   padding-top: max(10px, env(safe-area-inset-top));
 }
 
+/* GCam-style Blue Circular Progress Bar — pure GPU compositor (zero filter/dasharray lag!) */
+@keyframes albumBlueSpin {
+  0% {
+    transform: translateZ(0) rotate(0deg);
+  }
+  100% {
+    transform: translateZ(0) rotate(360deg);
+  }
+}
+@keyframes albumBlueFillSweep {
+  0% {
+    stroke-dashoffset: 175.93;
+    opacity: 1;
+  }
+  65% {
+    stroke-dashoffset: 0;
+    opacity: 1;
+  }
+  85% {
+    stroke-dashoffset: 0;
+    opacity: 0.96;
+  }
+  100% {
+    stroke-dashoffset: 0;
+    opacity: 0;
+  }
+}
+@keyframes albumThumbPop {
+  0% {
+    transform: translateZ(0) scale(0.88);
+  }
+  55% {
+    transform: translateZ(0) scale(1.05);
+  }
+  100% {
+    transform: translateZ(0) scale(1);
+  }
+}
+.animate-album-blue-spin {
+  will-change: transform;
+  animation: albumBlueSpin 0.78s linear infinite;
+}
+.animate-album-blue-fill {
+  stroke-dasharray: 175.93;
+  stroke-dashoffset: 175.93;
+  will-change: stroke-dashoffset, opacity;
+  animation: albumBlueFillSweep 0.85s cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+.animate-album-thumb-pop {
+  will-change: transform;
+  animation: albumThumbPop 0.34s cubic-bezier(0.22, 1.32, 0.36, 1) forwards;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .animate-shutter-flash,
   .animate-camera-blink,
   .animate-focus-snap,
   .animate-toast-in,
   .animate-sheet-up,
-  .animate-live-pulse {
+  .animate-live-pulse,
+  .animate-album-blue-spin,
+  .animate-album-blue-fill,
+  .animate-album-thumb-pop {
     animation: none !important;
   }
   .liquid-glass,

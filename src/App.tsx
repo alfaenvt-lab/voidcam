@@ -35,15 +35,28 @@ import { ZoomDial } from './components/ZoomDial';
 import { useCameraEngine } from './hooks/useCameraEngine';
 import { getStabilizerLabels, getTexts } from './lib/i18n';
 import { isRtlLanguage } from './lib/languages';
+import {
+  connectDeviceAlbumFolder,
+  disconnectDeviceAlbumFolder,
+  exportMediaToDeviceGallery,
+  getSavedAlbumFolderName,
+  isDirectoryPickerSupported,
+} from './lib/deviceGallery';
 import { BUILTIN_LUTS, computeCombinedCssFilter } from './lib/lutEngine';
 import {
   applyComputationalHdrHd,
   captureSharpestFrame,
+  checkMicrophonePermissionState,
   drawWatermarkStamp,
+  encodeSpeedVideoFromFrames,
   isCanvasNearlyBlack,
+  MicPermissionState,
+  pickSupportedAudioMimeType,
   pickSupportedVideoMimeType,
   playShutterSound,
   renderSourceToCanvas,
+  requestMicrophonePermission,
+  requestMicStream,
   zoomToFocalMm,
 } from './lib/mediaCapture';
 import {
@@ -63,6 +76,11 @@ import {
 } from './lib/storage';
 import { VoidWebGLRenderer } from './lib/webglFilter';
 import { GcamXmlConfig, mergeXmlIntoTone } from './lib/xmlConfig';
+import {
+  getXpanFilterById,
+  mergeXpanFilmIntoTone,
+  XPAN_FILM_FILTERS,
+} from './lib/xpanFilters';
 import {
   ACCENT_THEMES,
   AspectRatio,
@@ -91,8 +109,17 @@ const STABILIZER_ORDER: StabilizerMode[] = [
 ];
 
 export default function App() {
-  const [settings, setSettings] = useState<CameraSettings>(() => loadSettings());
+  const [settings, setSettings] = useState<CameraSettings>(() => ({
+    ...loadSettings(),
+    liveDuration: 3.0,
+    accentTheme: 'purple',
+    gridMode: 'off',
+    showLevel: false,
+    hdrPlus: true,
+    aiHdrBoost: true,
+  }));
   const [mode, setMode] = useState<CameraMode>('foto');
+  const [fotoBokeh, setFotoBokeh] = useState<number>(0);
 
   // Target zoom vs smoothly interpolated display/render zoom
   const [currentZoom, setCurrentZoom] = useState<number>(1);
@@ -105,6 +132,9 @@ export default function App() {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const [studioTab, setStudioTab] = useState<StudioTab>('camera');
   const [galleryOpen, setGalleryOpen] = useState(false);
+  const galleryOpenRef = useRef(false);
+  galleryOpenRef.current = galleryOpen;
+  const flashProbeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [galleryInitialId, setGalleryInitialId] = useState<string | null>(null);
   const [showEvBar, setShowEvBar] = useState(false);
   const [hideControls, setHideControls] = useState(false);
@@ -116,13 +146,50 @@ export default function App() {
   const [xmlConfigs, setXmlConfigs] = useState<GcamXmlConfig[]>([]);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const [micPermission, setMicPermission] = useState<MicPermissionState>('unknown');
+  const micAutoPromptedRef = useRef(false);
+  const [albumFolderName, setAlbumFolderName] = useState<string | null>(null);
+  const folderPickerSupported = useMemo(() => isDirectoryPickerSupported(), []);
 
   const [flashOverlay, setFlashOverlay] = useState(false);
   const [softFlashLit, setSoftFlashLit] = useState(false);
-  const [cameraBlinkLit, setCameraBlinkLit] = useState(false);
   const [videoTorchOn, setVideoTorchOn] = useState(false);
   const [isCapturing, setIsCapturing] = useState(false);
   const [liveRecProgress, setLiveRecProgress] = useState(false);
+  const [albumRingSeq, setAlbumRingSeq] = useState(0);
+  const [albumRingPhase, setAlbumRingPhase] = useState<'idle' | 'spinning' | 'closing'>('idle');
+  const albumRingTimerRef = useRef<number | null>(null);
+  const albumRingCloseTimerRef = useRef<number | null>(null);
+  const triggerAlbumSaveAnim = useCallback(() => {
+    setAlbumRingSeq((n) => n + 1);
+    setAlbumRingPhase('spinning');
+    if (albumRingTimerRef.current) {
+      window.clearTimeout(albumRingTimerRef.current);
+    }
+    if (albumRingCloseTimerRef.current) {
+      window.clearTimeout(albumRingCloseTimerRef.current);
+    }
+    // Phase 1: guaranteed visible bright blue circular spin like GCam HDR processing (~820ms)
+    albumRingTimerRef.current = window.setTimeout(() => {
+      setAlbumRingPhase('closing');
+      // Phase 2: smooth clockwise fill to 100% + hold + fade (~900ms)
+      albumRingCloseTimerRef.current = window.setTimeout(() => {
+        setAlbumRingPhase('idle');
+        albumRingCloseTimerRef.current = null;
+      }, 900);
+      albumRingTimerRef.current = null;
+    }, 820);
+  }, []);
+  useEffect(() => {
+    return () => {
+      if (albumRingTimerRef.current) {
+        window.clearTimeout(albumRingTimerRef.current);
+      }
+      if (albumRingCloseTimerRef.current) {
+        window.clearTimeout(albumRingCloseTimerRef.current);
+      }
+    };
+  }, []);
   const [countdown, setCountdown] = useState<number | null>(null);
   const [focusPoint, setFocusPoint] = useState<{ x: number; y: number } | null>(null);
   const focusTimerRef = useRef<number | null>(null);
@@ -132,6 +199,7 @@ export default function App() {
   // GPU WebGL live canvas renderer
   const glCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const glRendererRef = useRef<VoidWebGLRenderer | null>(null);
+  const glCanvasFreshRef = useRef<boolean>(false);
   const [webglActive, setWebglActive] = useState(false);
   const compareLutOriginalRef = useRef(false);
 
@@ -142,12 +210,52 @@ export default function App() {
   const liveRecProgressRef = useRef(false);
   liveRecProgressRef.current = liveRecProgress;
   const [recordingSec, setRecordingSec] = useState(0);
+  const [isProcessingVideo, setIsProcessingVideo] = useState(false);
+  const [slomoSpeed, setSlomoSpeed] = useState<0.5 | 0.25 | 0.125>(0.25);
+  const [timelapseSpeed, setTimelapseSpeed] = useState<2 | 4 | 8 | 15>(8);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const recordIntervalRef = useRef<number | null>(null);
   const recordStartRef = useRef<number>(0);
   const recordChunksRef = useRef<BlobPart[]>([]);
+  const recordMicStreamRef = useRef<MediaStream | null>(null);
   const recordFallbackCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const recordRafRef = useRef<number | null>(null);
+  const isStartingRecordRef = useRef<boolean>(false);
+  // Real speed-shifted Slow-Mo / Time-lapse frame capture refs
+  const speedModeRef = useRef<'none' | 'slomo' | 'waktu'>('none');
+  const speedFramesRef = useRef<Blob[]>([]);
+  const speedCaptureTimerRef = useRef<number | null>(null);
+  const speedCaptureBusyRef = useRef<boolean>(false);
+  const speedPosterRef = useRef<string>('');
+  const speedDimsRef = useRef<{ width: number; height: number }>({ width: 0, height: 0 });
+  const speedFactorRef = useRef<number>(1);
+  const speedMicStreamRef = useRef<MediaStream | null>(null);
+  const speedAudioRecorderRef = useRef<MediaRecorder | null>(null);
+  const speedAudioChunksRef = useRef<BlobPart[]>([]);
+  const speedAudioMimeRef = useRef<string>('audio/webm');
+  const speedMetaRef = useRef<{
+    lutName: string;
+    ev: number;
+    logProfile: boolean;
+    stabilizerMode: CameraSettings['stabilizerMode'];
+    deviceName: string;
+    zoom: number;
+    focalMm: number;
+    resolutionLabel: string;
+    aspectRatio: AspectRatio;
+    videoFps: VideoFps;
+  }>({
+    lutName: 'Original',
+    ev: 0,
+    logProfile: false,
+    stabilizerMode: 'off',
+    deviceName: '',
+    zoom: 1,
+    focalMm: 24,
+    resolutionLabel: '1080p · 30p',
+    aspectRatio: 'full',
+    videoFps: 30,
+  });
 
   // Touch gestures (two-finger pinch-to-zoom + single-finger horizontal swipe between modes)
   const pinchRef = useRef<{ startDist: number; startZoom: number } | null>(null);
@@ -179,11 +287,24 @@ export default function App() {
         : undefined,
     [xmlConfigs, settings.activeXmlId]
   );
+  // 8 exclusive film filters only active inside XPan mode!
+  const activeXpanFilter = useMemo(
+    () => (mode === 'xpan' ? getXpanFilterById(settings.activeXpanFilterId) : XPAN_FILM_FILTERS[0]),
+    [mode, settings.activeXpanFilterId]
+  );
+
+  // Sync hardware Exposure Lock (AE Lock) whenever toggled
+  useEffect(() => {
+    if (camera.isLiveCamera) {
+      void camera.setAeLock(settings.aeLock);
+    }
+  }, [camera.isLiveCamera, camera.setAeLock, settings.aeLock]);
 
   // Keep latest values accessible inside 60fps WebGL loop with ZERO effect teardown
   const stateRef = useRef({
     settings,
     mode,
+    fotoBokeh,
     effectiveAspectRatio,
     activeLut,
     activeXml,
@@ -198,6 +319,7 @@ export default function App() {
   stateRef.current = {
     settings,
     mode,
+    fotoBokeh,
     effectiveAspectRatio,
     activeLut,
     activeXml,
@@ -227,23 +349,27 @@ export default function App() {
     const hasXml = Boolean(activeXml && (settings.xmlIntensity ?? 100) > 0);
     const hasBokeh =
       (mode === 'sinematik' && settings.cinematicBokeh > 0) ||
-      (mode === 'potret' && settings.portraitAperture < 12);
+      ((mode === 'foto' || mode === 'potret') && fotoBokeh > 0);
     const hasStab = isVideo && settings.stabilizerMode !== 'off';
+    const hasPortraitLight = mode === 'potret' && settings.portraitLight !== 'natural';
     return Boolean(
       hasLut ||
         hasXml ||
         hasTone ||
         hasBokeh ||
         hasStab ||
+        hasPortraitLight ||
         settings.logProfile ||
         settings.hdrPlus ||
         settings.aiHdrBoost ||
+        settings.iphone18Hdr ||
         settings.highlightDim > 0 ||
         settings.sharpness > 0 ||
         settings.halation > 0 ||
         settings.fade > 0 ||
+        settings.focusPeaking ||
+        activeXpanFilter.id !== 'xpan_normal' ||
         mode === 'malam' ||
-        mode === 'potret' ||
         effectiveAspectRatio === 'xpan' ||
         currentZoom < 0.99 ||
         isRecording ||
@@ -252,8 +378,10 @@ export default function App() {
   }, [
     activeLut.id,
     activeXml,
+    activeXpanFilter.id,
     currentZoom,
     effectiveAspectRatio,
+    fotoBokeh,
     isRecording,
     isVideo,
     liveRecProgress,
@@ -261,12 +389,14 @@ export default function App() {
     settings.aiHdrBoost,
     settings.cinematicBokeh,
     settings.fade,
+    settings.focusPeaking,
     settings.halation,
     settings.hdrPlus,
     settings.highlightDim,
+    settings.iphone18Hdr,
     settings.logProfile,
     settings.lutIntensity,
-    settings.portraitAperture,
+    settings.portraitLight,
     settings.sharpness,
     settings.stabilizerMode,
     settings.tone,
@@ -274,9 +404,18 @@ export default function App() {
   ]);
   const directVideoActive = Boolean(settings.directPreview && !needsWebglFx);
 
-  // Persist settings & apply dynamic Liquid Glass CSS variables
+  // Gate gyro/orientation sensor math & UI tilt re-renders to zero when stabilizer & waterpass are OFF!
   useEffect(() => {
-    saveSettings(settings);
+    const stabActive = isVideo && settings.stabilizerMode !== 'off';
+    const uiTiltActive =
+      settings.showLevel ||
+      (isVideo &&
+        (settings.stabilizerMode === 'horizon_lock' || settings.stabilizerMode === 'lock_360'));
+    camera.setMotionTrackingMode(stabActive, uiTiltActive);
+  }, [camera.setMotionTrackingMode, isVideo, settings.showLevel, settings.stabilizerMode]);
+
+  // Apply dynamic Liquid Glass CSS variables immediately & debounce localStorage write to eliminate slider stutter
+  useEffect(() => {
     const root = document.documentElement;
     root.style.setProperty('--void-accent', accent.hex);
     root.style.setProperty('--void-accent-soft', accent.soft);
@@ -286,6 +425,16 @@ export default function App() {
     root.dir = isRtlLanguage(settings.language) ? 'rtl' : 'ltr';
     root.classList.toggle('void-lite', Boolean(settings.liteMode));
     root.classList.toggle('void-reduce-fx', Boolean(settings.reduceMotionEffects));
+
+    const timer = window.setTimeout(() => {
+      saveSettings(settings);
+    }, 220);
+    const flushOnHide = () => saveSettings(settings);
+    window.addEventListener('pagehide', flushOnHide);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('pagehide', flushOnHide);
+    };
   }, [accent, settings]);
 
   // Turn off continuous video torch if leaving video mode
@@ -296,17 +445,54 @@ export default function App() {
     }
   }, [camera, isVideo, videoTorchOn]);
 
-  // Initial load of IndexedDB media + custom LUTs + saved GCam XML configs
+  // Initial load of IndexedDB media + custom LUTs + saved GCam XML configs (merge to never overwrite fresh imports)
   useEffect(() => {
     loadAllMedia().then(setMediaItems).catch(() => {});
-    loadCustomLuts().then(setCustomLuts).catch(() => {});
-    loadCustomXmls().then(setXmlConfigs).catch(() => {});
+    loadCustomLuts()
+      .then((loaded) => {
+        setCustomLuts((prev) => {
+          const map = new Map<string, LutPreset>();
+          for (const l of loaded) map.set(l.id, l);
+          for (const l of prev) map.set(l.id, l);
+          return Array.from(map.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        });
+      })
+      .catch(() => {});
+    loadCustomXmls()
+      .then((loaded) => {
+        setXmlConfigs((prev) => {
+          const map = new Map<string, GcamXmlConfig>();
+          for (const x of loaded) map.set(x.id, x);
+          for (const x of prev) map.set(x.id, x);
+          return Array.from(map.values()).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+        });
+      })
+      .catch(() => {});
   }, []);
+
+  // Safety guard: never allow compare-original hold state to stay stuck after closing drawer / switching tab
+  useEffect(() => {
+    compareLutOriginalRef.current = false;
+  }, [drawerOpen, studioTab]);
 
   const notify = useCallback((msg: string) => {
     setToastMsg(msg);
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 2200);
+  }, []);
+
+  // Check current microphone permission state and saved Voidcam album folder on mount
+  useEffect(() => {
+    let active = true;
+    void checkMicrophonePermissionState().then((state) => {
+      if (active) setMicPermission(state);
+    });
+    void getSavedAlbumFolderName().then((name) => {
+      if (active) setAlbumFolderName(name);
+    });
+    return () => {
+      active = false;
+    };
   }, []);
 
   const updateSettings = useCallback((patch: Partial<CameraSettings>) => {
@@ -316,6 +502,81 @@ export default function App() {
       tone: patch.tone ? patch.tone : prev.tone,
     }));
   }, []);
+
+  const handleConnectAlbumFolder = useCallback(async () => {
+    try {
+      const result = await connectDeviceAlbumFolder();
+      if (result) {
+        setAlbumFolderName(result.name);
+        updateSettings({ autoSaveToGallery: true });
+        notify(
+          settings.language === 'id'
+            ? `Album terhubung ke folder "${result.name}"`
+            : `Connected to "${result.name}" folder`
+        );
+      }
+    } catch {
+      notify(
+        settings.language === 'id'
+          ? 'Pemilihan folder dibatalkan'
+          : 'Folder selection cancelled'
+      );
+    }
+  }, [notify, settings.language, updateSettings]);
+
+  const handleDisconnectAlbumFolder = useCallback(async () => {
+    await disconnectDeviceAlbumFolder();
+    setAlbumFolderName(null);
+    notify(
+      settings.language === 'id'
+        ? 'Folder album diputus — beralih ke unduh otomatis'
+        : 'Album folder disconnected'
+    );
+  }, [notify, settings.language]);
+
+  // Prompt Android APK / WebView / browser for microphone permission once after camera is live
+  useEffect(() => {
+    if (!camera.isLiveCamera || welcomeOpen || micAutoPromptedRef.current) return;
+    micAutoPromptedRef.current = true;
+    void (async () => {
+      const current = await checkMicrophonePermissionState();
+      if (current === 'granted') {
+        setMicPermission('granted');
+        return;
+      }
+      if (current === 'denied') {
+        setMicPermission('denied');
+        return;
+      }
+      const res = await requestMicrophonePermission();
+      setMicPermission(res === 'granted' ? 'granted' : res === 'denied' ? 'denied' : 'unknown');
+    })();
+  }, [camera.isLiveCamera, welcomeOpen]);
+
+  const handleRequestMicPermission = useCallback(async () => {
+    const res = await requestMicrophonePermission();
+    if (res === 'granted') {
+      setMicPermission('granted');
+      notify(
+        settings.language === 'id'
+          ? 'Izin mikrofon aktif! Suara siap direkam.'
+          : 'Microphone permission granted!'
+      );
+    } else if (res === 'denied') {
+      setMicPermission('denied');
+      notify(
+        settings.language === 'id'
+          ? 'Izin mikrofon ditolak — aktifkan di Pengaturan HP'
+          : 'Microphone denied — enable in device settings'
+      );
+    } else {
+      notify(
+        settings.language === 'id'
+          ? 'Perangkat ini tidak mendukung mikrofon web'
+          : 'Microphone unsupported on this device'
+      );
+    }
+  }, [notify, settings.language]);
 
   const handleModeChange = useCallback(
     (nextMode: CameraMode) => {
@@ -453,16 +714,35 @@ export default function App() {
     let smoothedPanY = 0;
     let smoothedStabZoom = 1;
     let lastDisplayedScale = 1;
+    let lastVideoTime = -1;
+    let lastRenderScale = 1;
+    let lastRenderRot = 0;
+    let lastRenderPanX = 0;
+    let lastRenderPanY = 0;
+    let lastFxKey = '';
 
     const loop = (ts: number) => {
       if (stopped) return;
       rafId = requestAnimationFrame(loop);
 
+      if (document.hidden || (galleryOpenRef.current && !isRecordingRef.current)) {
+        return;
+      }
+
       const st = stateRef.current;
       const fpsCap = st.settings.previewFpsCap;
-      // Default 'auto' runs at smooth native 60fps so camera movement never feels sluggish/trailing!
-      const effectiveFps = fpsCap === 24 ? 24 : fpsCap === 30 ? 30 : 60;
-      const minFrameMs = effectiveFps >= 60 ? 12 : effectiveFps <= 24 ? 40 : 31;
+      // Solid 30fps matches real phone camera sensors and eliminates GPU heat/lag on 120Hz screens!
+      // Only push 60fps when actively recording 60fps video.
+      const recordingHighFps = isRecordingRef.current && st.settings.videoFps >= 60;
+      const effectiveFps =
+        fpsCap === 24
+          ? 24
+          : fpsCap === 30
+            ? 30
+            : recordingHighFps
+              ? 60
+              : 30;
+      const minFrameMs = effectiveFps >= 60 ? 15 : effectiveFps <= 24 ? 40 : 32;
       if (ts - lastTs < minFrameMs) {
         return;
       }
@@ -622,25 +902,31 @@ export default function App() {
           const anyXml = Boolean(st.activeXml && (st.settings.xmlIntensity ?? 100) > 0);
           const anyBokeh =
             (st.mode === 'sinematik' && st.settings.cinematicBokeh > 0) ||
-            (st.mode === 'potret' && st.settings.portraitAperture < 12);
+            ((st.mode === 'foto' || st.mode === 'potret') && st.fotoBokeh > 0);
+          const anyPortraitLight =
+            st.mode === 'potret' && st.settings.portraitLight !== 'natural';
           const anyFx =
             anyTone ||
             anyLut ||
             anyXml ||
             anyBokeh ||
+            anyPortraitLight ||
             stab !== 'off' ||
             st.settings.logProfile ||
             st.settings.hdrPlus ||
             st.settings.aiHdrBoost ||
+            st.settings.iphone18Hdr ||
             st.settings.highlightDim > 0 ||
             st.settings.sharpness > 0 ||
             st.settings.halation > 0 ||
             st.settings.fade > 0 ||
+            st.settings.focusPeaking ||
+            (st.mode === 'xpan' && st.settings.activeXpanFilterId !== 'xpan_normal') ||
             st.mode === 'malam' ||
-            st.mode === 'potret' ||
             st.effectiveAspectRatio === 'xpan' ||
             smoothZoomRef.current < 0.99;
           if (!anyFx) {
+            glCanvasFreshRef.current = false;
             if (Math.abs(lastDisplayedScale - liveDigital) > 0.002) {
               lastDisplayedScale = liveDigital;
               setDisplayDigitalScale(liveDigital);
@@ -649,23 +935,47 @@ export default function App() {
           }
         }
 
+        // Skip duplicate WebGL pass ONLY when video frame, motion, AND LUT/XML/FX params are unchanged
+        const curVidTime = vid.currentTime;
+        const motionChanged =
+          Math.abs(liveDigital - lastRenderScale) > 0.003 ||
+          Math.abs(smoothedRotRad - lastRenderRot) > 0.003 ||
+          (stab !== 'off' &&
+            (Math.abs(smoothedPanX - lastRenderPanX) > 0.0008 ||
+              Math.abs(smoothedPanY - lastRenderPanY) > 0.0008));
+        const fxKey = `${st.activeLut.id}|${st.activeLut.cubeData?.size || 0}|${st.settings.lutIntensity}|${st.activeXml?.id || ''}|${st.settings.xmlIntensity ?? 100}|${compareLutOriginalRef.current ? 1 : 0}|${st.mode}|${st.settings.activeXpanFilterId}|${st.effectiveAspectRatio}|${st.settings.iphone18Hdr ? 1 : 0}|${st.settings.hdrPlus ? 1 : 0}|${st.settings.aiHdrBoost ? 1 : 0}|${st.settings.logProfile ? 1 : 0}|${st.settings.sharpness}|${st.settings.highlightDim}|${st.settings.halation}|${st.settings.fade}|${st.settings.focusPeaking ? 1 : 0}|${st.settings.portraitLight}|${st.settings.cinematicBokeh}|${st.fotoBokeh}|${st.settings.tone.exposure}|${st.settings.tone.contrast}|${st.settings.tone.saturation}|${st.settings.tone.warmth}|${st.settings.tone.tint}|${st.settings.tone.shadows}|${st.settings.tone.highlights}|${st.settings.tone.vignette}|${st.settings.tone.grain}`;
+        const fxChanged = fxKey !== lastFxKey;
+        if (curVidTime === lastVideoTime && !motionChanged && !fxChanged && glCanvasFreshRef.current) {
+          return;
+        }
+        lastVideoTime = curVidTime;
+        lastRenderScale = liveDigital;
+        lastRenderRot = smoothedRotRad;
+        lastRenderPanX = smoothedPanX;
+        lastRenderPanY = smoothedPanY;
+        lastFxKey = fxKey;
+
         const qMode = st.settings.previewQuality || 'auto';
-        const userPreviewW = qMode === 'hemat' ? 640 : qMode === 'tajam' ? 1080 : 840;
+        const userPreviewW = qMode === 'hemat' ? 600 : qMode === 'tajam' ? 1280 : 960;
         const previewMaxW = isLite
-          ? isRecordingRef.current
+          ? isRecordingRef.current || liveRecProgressRef.current
+            ? 720
+            : Math.min(540, userPreviewW)
+          : liveRecProgressRef.current
             ? 960
-            : Math.min(640, userPreviewW)
-          : isRecordingRef.current
-            ? isHighFps
-              ? 1280
-              : st.settings.videoResSize === '1080p'
-                ? 1280
-                : 1600
-            : userPreviewW;
+            : isRecordingRef.current
+              ? isHighFps || st.settings.videoResSize === '1080p'
+                ? 1080
+                : 1280
+              : userPreviewW;
 
         const comparingOrig = compareLutOriginalRef.current;
         const xmlFactor = st.activeXml ? Math.max(0, Math.min(1, (st.settings.xmlIntensity ?? 100) / 100)) : 0;
-        const stackedTone = comparingOrig
+        const xpanF =
+          st.mode === 'xpan' && !comparingOrig
+            ? getXpanFilterById(st.settings.activeXpanFilterId)
+            : XPAN_FILM_FILTERS[0];
+        const baseStackedTone = comparingOrig
           ? {
               exposure: st.settings.tone.exposure,
               contrast: 0,
@@ -678,82 +988,128 @@ export default function App() {
               grain: 0,
             }
           : mergeXmlIntoTone(st.settings.tone, st.activeXml, st.settings.xmlIntensity ?? 100);
+        const stackedTone =
+          st.mode === 'xpan' && !comparingOrig
+            ? mergeXpanFilmIntoTone(baseStackedTone, xpanF)
+            : baseStackedTone;
 
         const xmlSharp = comparingOrig || !st.activeXml ? 0 : st.activeXml.params.sharpness * xmlFactor;
         const xmlHiDim = comparingOrig || !st.activeXml ? 0 : st.activeXml.params.highlightDim * xmlFactor;
+        const liveMotionSharp = liveRecProgressRef.current ? 20 : isRecordingRef.current ? 14 : 12;
         const sharpBoost = Math.min(
           100,
-          st.settings.sharpness + xmlSharp + (stab === 'super' ? 12 : 0)
+          Math.max(st.settings.sharpness, liveMotionSharp) +
+            xmlSharp +
+            (xpanF.sharpness || 0) +
+            (stab === 'super' ? 12 : 0)
         );
         const highlightDimCombined = Math.min(100, st.settings.highlightDim + xmlHiDim);
         const xmlHdrActive = Boolean(!comparingOrig && st.activeXml?.params.hdrBoost && xmlFactor > 0.25);
+        const combinedHalation = Math.min(
+          1,
+          ((st.settings.halation || 0) + (xpanF.halation || 0)) / 100
+        );
+        const combinedFade = Math.min(
+          1,
+          ((st.settings.fade || 0) + (xpanF.fade || 0)) / 100
+        );
 
         const bokehStrength =
           st.mode === 'sinematik'
             ? Math.min(1, Math.max(0, (st.settings.cinematicBokeh || 0) / 100))
-            : st.mode === 'potret' && st.settings.portraitAperture < 12
-              ? Math.min(0.75, Math.max(0, (12 - st.settings.portraitAperture) / 13))
+            : st.mode === 'foto' || st.mode === 'potret'
+              ? Math.min(1, Math.max(0, st.fotoBokeh / 100))
               : 0;
 
-        renderer.render(
-          vid,
-          {
-            zoom: liveDigital,
-            aspectRatio: st.effectiveAspectRatio,
-            mirror: st.facingMode === 'user',
-            lut: comparingOrig ? BUILTIN_LUTS[0] : st.activeLut,
-            lutIntensity: comparingOrig ? 0 : st.settings.lutIntensity,
-            tone: stackedTone,
-            logProfile: comparingOrig ? false : st.settings.logProfile,
-            hdrPlus: st.settings.hdrPlus || xmlHdrActive,
-            aiHdrBoost: st.settings.aiHdrBoost,
-            highlightDim: highlightDimCombined,
-            sharpness: sharpBoost,
-            isNightMode: st.mode === 'malam',
-            isPortrait: st.mode === 'potret',
-            portraitLight: st.settings.portraitLight,
-            lockSize: recordingNow,
-            rotationRad: smoothedRotRad,
-            stabZoom: smoothedStabZoom,
-            panOffsetX: smoothedPanX,
-            panOffsetY: smoothedPanY,
-            bokehStrength,
-            bokehFocusX: st.settings.cinematicFocusX ?? 0.5,
-            bokehFocusY: st.settings.cinematicFocusY ?? 0.48,
-            bokehMode: st.mode === 'potret' ? 1 : 0,
-            halation: comparingOrig || isLite ? 0 : (st.settings.halation || 0) / 100,
-            fade: comparingOrig ? 0 : (st.settings.fade || 0) / 100,
-            wideExpand,
-          },
-          previewMaxW
-        );
+        let rendered = false;
+        try {
+          rendered = renderer.render(
+            vid,
+            {
+              zoom: liveDigital,
+              aspectRatio: st.effectiveAspectRatio,
+              mirror: st.facingMode === 'user' && st.settings.mirrorSelfie,
+              lut: comparingOrig ? BUILTIN_LUTS[0] : st.activeLut,
+              lutIntensity: comparingOrig ? 0 : st.settings.lutIntensity,
+              tone: stackedTone,
+              logProfile: comparingOrig ? false : st.settings.logProfile,
+              hdrPlus: st.settings.hdrPlus || xmlHdrActive,
+              aiHdrBoost: st.settings.aiHdrBoost,
+              iphone18Hdr: st.settings.iphone18Hdr,
+              highlightDim: highlightDimCombined,
+              sharpness: sharpBoost,
+              isNightMode: st.mode === 'malam',
+              isPortrait: st.mode === 'potret',
+              portraitLight: st.settings.portraitLight,
+              lockSize: recordingNow,
+              rotationRad: smoothedRotRad,
+              stabZoom: smoothedStabZoom,
+              panOffsetX: smoothedPanX,
+              panOffsetY: smoothedPanY,
+              bokehStrength,
+              bokehFocusX: st.settings.cinematicFocusX ?? 0.5,
+              bokehFocusY: st.settings.cinematicFocusY ?? 0.48,
+              bokehMode: st.mode === 'foto' || st.mode === 'potret' ? 2 : 0,
+              halation: comparingOrig || isLite ? 0 : combinedHalation,
+              fade: comparingOrig ? 0 : combinedFade,
+              wideExpand,
+              focusPeaking: Boolean(st.settings.focusPeaking),
+              monoFilm: Boolean(st.mode === 'xpan' && !comparingOrig && xpanF.mono),
+            },
+            previewMaxW
+          );
+        } catch {
+          rendered = false;
+        }
+        glCanvasFreshRef.current = Boolean(rendered);
+        if (!rendered && !renderer.isSupported) {
+          setWebglActive(false);
+        }
       }
     };
 
     rafId = requestAnimationFrame(loop);
     return () => {
       stopped = true;
+      glCanvasFreshRef.current = false;
       cancelAnimationFrame(rafId);
       renderer.dispose();
       glRendererRef.current = null;
     };
   }, [camera.activeHardwareZoomRef, camera.orientationRef, camera.videoRef]);
 
-  // CSS fallback filter (only used if WebGL is unavailable)
+  // CSS fallback filter (used if WebGL is unavailable — supports BOTH .cube approx tone AND GCam XML!)
   const previewCssFilter = useMemo(() => {
+    const xmlFactor = activeXml
+      ? Math.max(0, Math.min(1, (settings.xmlIntensity ?? 100) / 100))
+      : 0;
+    const stackedTone = mergeXmlIntoTone(
+      settings.tone,
+      activeXml,
+      settings.xmlIntensity ?? 100
+    );
+    const xmlHdr = Boolean(activeXml?.params.hdrBoost && xmlFactor > 0.25);
     let base = computeCombinedCssFilter(
       activeLut,
       settings.lutIntensity,
-      settings.tone,
+      stackedTone,
       settings.logProfile,
-      settings.hdrPlus
+      settings.hdrPlus || xmlHdr
     );
-    if (settings.highlightDim > 5) {
-      const b = Math.max(0.45, 1 - (settings.highlightDim / 100) * 0.42);
+    const combinedHiDim = Math.min(
+      100,
+      settings.highlightDim + (activeXml ? activeXml.params.highlightDim * xmlFactor : 0)
+    );
+    const combinedSharp = Math.min(
+      100,
+      settings.sharpness + (activeXml ? activeXml.params.sharpness * xmlFactor : 0)
+    );
+    if (combinedHiDim > 5) {
+      const b = Math.max(0.45, 1 - (combinedHiDim / 100) * 0.42);
       base = `${base} brightness(${b.toFixed(2)})`;
     }
-    if (settings.sharpness > 15) {
-      const c = 1 + (settings.sharpness / 100) * 0.12;
+    if (combinedSharp > 15) {
+      const c = 1 + (combinedSharp / 100) * 0.12;
       base = `${base} contrast(${c.toFixed(2)})`;
     }
     if (mode === 'malam') {
@@ -762,9 +1118,14 @@ export default function App() {
     if (mode === 'potret' && settings.portraitLight === 'mono') {
       base = `${base} grayscale(1) contrast(1.25)`;
     }
+    if (mode === 'xpan' && activeXpanFilter.mono) {
+      base = `${base} grayscale(1) contrast(1.2)`;
+    }
     return base;
   }, [
     activeLut,
+    activeXml,
+    activeXpanFilter.mono,
     mode,
     settings.hdrPlus,
     settings.highlightDim,
@@ -773,6 +1134,7 @@ export default function App() {
     settings.portraitLight,
     settings.sharpness,
     settings.tone,
+    settings.xmlIntensity,
   ]);
 
   const getRealVideoSource = useCallback((): HTMLVideoElement | null => {
@@ -790,91 +1152,218 @@ export default function App() {
   }, [camera.hasVideoFrame, camera.isLiveCamera, camera.videoRef]);
 
   /**
-   * High-quality 30fps Live Photo clip recorder directly from the GPU WebGL canvas (8 Mbps crisp video!)
+   * Smooth, lag-free 30fps Live Photo clip recorder (2.5 Mbps MP4/WebM)
+   * with optional crisp HDR finale crossfade + hold baked directly into the video!
    */
   const recordSmoothLiveClip = useCallback(
-    async (durationMs: number): Promise<{ blob: Blob; mimeType: string } | null> => {
+    async (
+      durationMs: number,
+      onBuildFinale?: () => Promise<HTMLCanvasElement | null>
+    ): Promise<{ blob: Blob; mimeType: string } | null> => {
       if (typeof MediaRecorder === 'undefined') return null;
 
       const glCanvas = glCanvasRef.current;
       const vid = getRealVideoSource();
-      let targetCanvas: HTMLCanvasElement;
-      let stopDrawLoop: (() => void) | null = null;
+      if (!vid && !(glCanvas && glCanvas.width > 10)) return null;
 
-      if (glCanvas && webglActive && glCanvas.width > 10) {
-        targetCanvas = glCanvas;
-      } else if (vid) {
-        const tmp = document.createElement('canvas');
-        targetCanvas = tmp;
-        let active = true;
-        const draw = () => {
-          if (!active) return;
-          renderSourceToCanvas(tmp, vid, {
-            zoom: digitalScaleRef.current,
-            aspectRatio: effectiveAspectRatio,
-            mirror: camera.facingMode === 'user',
-            lut: activeLut,
-            lutIntensity: settings.lutIntensity,
-            tone: settings.tone,
-            logProfile: settings.logProfile,
-            hdrPlus: settings.hdrPlus,
-            highlightDim: settings.highlightDim,
-            sharpness: settings.sharpness,
-            targetWidth: 1280,
-          });
-          requestAnimationFrame(draw);
-        };
-        draw();
-        stopDrawLoop = () => {
-          active = false;
-        };
-      } else {
-        return null;
-      }
+      const useGl = Boolean(
+        glCanvas &&
+          webglActive &&
+          glCanvasFreshRef.current &&
+          !directVideoActive &&
+          glCanvas.width > 10
+      );
+
+      const srcW = useGl && glCanvas ? glCanvas.width : vid?.videoWidth || 1280;
+      const srcH = useGl && glCanvas ? glCanvas.height : vid?.videoHeight || 720;
+      const maxLiveW = 960;
+      const scale = Math.min(1, maxLiveW / Math.max(1, srcW));
+      const recCanvas = document.createElement('canvas');
+      recCanvas.width = Math.max(160, Math.round(srcW * scale) & ~1);
+      recCanvas.height = Math.max(120, Math.round(srcH * scale) & ~1);
+      const ctx = recCanvas.getContext('2d', { alpha: false });
+      if (!ctx) return null;
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+
+      const mirror = camera.facingMode === 'user' && settings.mirrorSelfie;
+      let active = true;
+      let lastDrawTs = 0;
+      let lastSrcTime = -1;
+      let rafId = 0;
+
+      const drawLiveFrame = (force = false): boolean => {
+        const curGl = glCanvasRef.current;
+        const curVid = getRealVideoSource();
+        if (!force && curVid && curVid.currentTime === lastSrcTime) {
+          return false;
+        }
+        if (curVid) lastSrcTime = curVid.currentTime;
+        if (
+          curGl &&
+          webglActive &&
+          glCanvasFreshRef.current &&
+          !directVideoActive &&
+          curGl.width > 10
+        ) {
+          ctx.drawImage(curGl, 0, 0, recCanvas.width, recCanvas.height);
+          return true;
+        }
+        if (curVid && curVid.readyState >= 2) {
+          const vw = curVid.videoWidth || srcW;
+          const vh = curVid.videoHeight || srcH;
+          const z = Math.max(1, digitalScaleRef.current || 1);
+          const cropW = vw / z;
+          const cropH = vh / z;
+          const sx = (vw - cropW) / 2;
+          const sy = (vh - cropH) / 2;
+          ctx.save();
+          if (mirror) {
+            ctx.translate(recCanvas.width, 0);
+            ctx.scale(-1, 1);
+          }
+          ctx.drawImage(curVid, sx, sy, cropW, cropH, 0, 0, recCanvas.width, recCanvas.height);
+          ctx.restore();
+          return true;
+        }
+        return false;
+      };
+
+      // Draw frame 0 immediately so clip starts sharp from millisecond 0
+      drawLiveFrame(true);
+
+      let videoTrackRef: (MediaStreamTrack & { requestFrame?: () => void }) | undefined;
+      const drawLoop = (ts: number) => {
+        if (!active) return;
+        if (ts - lastDrawTs >= 28) {
+          lastDrawTs = ts;
+          if (drawLiveFrame(false)) {
+            videoTrackRef?.requestFrame?.();
+          }
+        }
+        rafId = requestAnimationFrame(drawLoop);
+      };
+      rafId = requestAnimationFrame(drawLoop);
+
+      let micStream: MediaStream | null = null;
+      const stopMic = () => {
+        if (micStream) {
+          micStream.getTracks().forEach((track) => track.stop());
+          micStream = null;
+        }
+      };
 
       try {
-        const stream = targetCanvas.captureStream(30);
-        const mimeType = pickSupportedVideoMimeType();
-        const recorder = new MediaRecorder(stream, {
-          mimeType,
-          videoBitsPerSecond: 8_000_000,
-        });
+        if (typeof recCanvas.captureStream !== 'function') {
+          active = false;
+          cancelAnimationFrame(rafId);
+          return null;
+        }
+        const stream = recCanvas.captureStream(30);
+        const videoTrack = stream.getVideoTracks()[0] as
+          | (MediaStreamTrack & { requestFrame?: () => void })
+          | undefined;
+        videoTrackRef = videoTrack;
+        if (settings.livePhotoSound) {
+          micStream = await requestMicStream();
+          if (micStream) {
+            micStream.getAudioTracks().forEach((track) => stream.addTrack(track));
+          }
+        }
+        const hasAudio = stream.getAudioTracks().length > 0;
+        const mimeType = pickSupportedVideoMimeType(hasAudio);
+        let recorder: MediaRecorder;
+        try {
+          recorder = new MediaRecorder(stream, {
+            mimeType,
+            videoBitsPerSecond: 4_800_000,
+            ...(hasAudio ? { audioBitsPerSecond: 160_000 } : {}),
+          });
+        } catch {
+          recorder = new MediaRecorder(stream);
+        }
         const chunks: BlobPart[] = [];
         recorder.ondataavailable = (e) => {
           if (e.data && e.data.size > 0) chunks.push(e.data);
         };
         const finished = new Promise<Blob>((resolve) => {
-          recorder.onstop = () => resolve(new Blob(chunks, { type: mimeType }));
+          recorder.onstop = () => resolve(new Blob(chunks, { type: recorder.mimeType || mimeType }));
         });
 
-        recorder.start(80);
+        recorder.start(500);
         await new Promise((r) => setTimeout(r, durationMs));
+
+        // Freeze the live loop right before the crisp HDR finale so we can crossfade cleanly!
+        active = false;
+        cancelAnimationFrame(rafId);
+
+        if (onBuildFinale) {
+          try {
+            const finaleCanvas = await onBuildFinale();
+            if (finaleCanvas && finaleCanvas.width > 10 && finaleCanvas.height > 10) {
+              // Snapshot last live frame to crossfade smoothly into crisp HDR result
+              const lastLive = document.createElement('canvas');
+              lastLive.width = recCanvas.width;
+              lastLive.height = recCanvas.height;
+              const lctx = lastLive.getContext('2d');
+              lctx?.drawImage(recCanvas, 0, 0);
+
+              // Snappy ease-out cubic 4-step (~180ms) dissolve into crisp HDR finale
+              const steps = 4;
+              for (let i = 1; i <= steps; i++) {
+                const tNorm = i / steps;
+                const alpha = 1 - Math.pow(1 - tNorm, 3);
+                ctx.globalAlpha = 1;
+                if (lctx) ctx.drawImage(lastLive, 0, 0, recCanvas.width, recCanvas.height);
+                ctx.globalAlpha = alpha;
+                ctx.drawImage(finaleCanvas, 0, 0, recCanvas.width, recCanvas.height);
+                ctx.globalAlpha = 1;
+                videoTrack?.requestFrame?.();
+                await new Promise((r) => setTimeout(r, 42));
+              }
+
+              // Hold the crisp HDR final frame clearly (~520ms) without bloating clip size
+              ctx.globalAlpha = 1;
+              ctx.drawImage(finaleCanvas, 0, 0, recCanvas.width, recCanvas.height);
+              videoTrack?.requestFrame?.();
+              await new Promise((r) => setTimeout(r, 520));
+            }
+          } catch {
+            // keep recorded live motion cleanly if finale build fails
+          }
+        }
+
         if (recorder.state !== 'inactive') recorder.stop();
         const blob = await finished;
-        stopDrawLoop?.();
         if (blob.size < 1000) return null;
-        return { blob, mimeType };
+        return { blob, mimeType: recorder.mimeType || mimeType };
       } catch {
-        stopDrawLoop?.();
         return null;
+      } finally {
+        active = false;
+        cancelAnimationFrame(rafId);
+        stopMic();
       }
     },
     [
       activeLut,
       camera.facingMode,
+      directVideoActive,
       effectiveAspectRatio,
       getRealVideoSource,
       settings.hdrPlus,
       settings.highlightDim,
+      settings.livePhotoSound,
       settings.logProfile,
       settings.lutIntensity,
+      settings.mirrorSelfie,
       settings.sharpness,
       settings.tone,
       webglActive,
     ]
   );
 
-  const executePhotoOrLiveCapture = useCallback(async () => {
+  const executePhotoOrLiveCapture = useCallback(async (opts?: { burstLabel?: string; skipLive?: boolean }) => {
     if (isVideo) return; // Strict video-only separation guard
     const vid = getRealVideoSource();
     if (!vid) {
@@ -884,142 +1373,320 @@ export default function App() {
 
     setIsCapturing(true);
 
+    let liveTorchActive = false;
     try {
-      // Soft synchronized flash pulse sequence (1x / 2x / 3x Live Flash — camera blinks on EVERY pulse!)
-      if (settings.flashMode !== 'off' && settings.flashMode !== 'auto') {
-        await camera.runFlashSequence(settings.flashMode, (lit) => {
-          setSoftFlashLit(lit);
-          setCameraBlinkLit(lit);
-        });
-        await new Promise((r) => setTimeout(r, 45));
-      }
-
-      if (settings.shutterSound) playShutterSound('shutter');
-      setFlashOverlay(true);
-      window.setTimeout(() => setFlashOverlay(false), 160);
-
       const targetW =
         settings.photoResolution === '48 MP'
-          ? 2560
+          ? settings.liteMode
+            ? 1920
+            : 2560
           : settings.photoResolution === '24 MP'
             ? 1920
             : 1280;
 
       const mainCanvas = document.createElement('canvas');
-      const isMirror = camera.facingMode === 'user';
+      const isMirror = camera.facingMode === 'user' && settings.mirrorSelfie;
       const isPortrait = mode === 'potret';
-      const anyHdrOn = Boolean(settings.hdrPlus || settings.aiHdrBoost || activeXml?.params.hdrBoost);
-      const shouldLive = settings.livePhoto && !isVideo && mode !== 'malam';
+      const anyHdrOn = Boolean(
+        settings.hdrPlus ||
+          settings.aiHdrBoost ||
+          settings.iphone18Hdr ||
+          activeXml?.params.hdrBoost
+      );
+      const shouldLive = !opts?.skipLive && settings.livePhoto && !isVideo && mode !== 'malam';
+
+      // Lightweight low-light luminance probe so Flash "Auto" fires naturally ONLY in dim scenes
+      let isLowLight = false;
+      if (settings.flashMode === 'auto') {
+        try {
+          let probe = flashProbeCanvasRef.current;
+          if (!probe) {
+            probe = document.createElement('canvas');
+            probe.width = 24;
+            probe.height = 18;
+            flashProbeCanvasRef.current = probe;
+          }
+          const pctx = probe.getContext('2d', { willReadFrequently: true });
+          if (pctx) {
+            pctx.drawImage(vid, 0, 0, 24, 18);
+            const data = pctx.getImageData(0, 0, 24, 18).data;
+            let lumSum = 0;
+            const pxCount = data.length / 4;
+            for (let i = 0; i < data.length; i += 4) {
+              lumSum += 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+            }
+            isLowLight = lumSum / Math.max(1, pxCount) < 68;
+          }
+        } catch {
+          isLowLight = false;
+        }
+      }
+
+      const willFireFlash =
+        settings.flashMode !== 'off' && (settings.flashMode !== 'auto' || isLowLight);
 
       let dims = { width: 0, height: 0 };
       const glCanvas = glCanvasRef.current;
 
-      // Capture high-bitrate 30fps Live Photo clip FIRST when live mode is active,
-      // so the final keyframe shown at the END of the Live Photo matches the crisp ending moment!
+      const captureTs = Date.now();
+      let stillPrepared = false;
+
+      const buildFinalStillCanvas = async (isLiveFinale: boolean): Promise<HTMLCanvasElement | null> => {
+        if (stillPrepared && dims.width > 0) return mainCanvas;
+
+        // Only read WebGL canvas when it is actively rendering live FX (never read stale frozen canvas when HDR/LUT/XML are OFF!)
+        const useFreshGlCanvas = Boolean(
+          glCanvas &&
+            webglActive &&
+            glCanvasFreshRef.current &&
+            !directVideoActive &&
+            glCanvas.width > 10
+        );
+
+        if (useFreshGlCanvas && glCanvas) {
+          mainCanvas.width = Math.min(targetW, Math.max(glCanvas.width, 1280));
+          mainCanvas.height = Math.round(
+            (mainCanvas.width * glCanvas.height) / Math.max(1, glCanvas.width)
+          );
+          const burstSamples = isLiveFinale ? 1 : 1;
+          dims = await captureSharpestFrame(glCanvas, mainCanvas, burstSamples, 0);
+        }
+
+        let frameValid = dims.width > 0 && !isCanvasNearlyBlack(mainCanvas);
+        if (!frameValid) {
+          const baseFallbackTone = mergeXmlIntoTone(
+            {
+              ...settings.tone,
+              exposure: mode === 'malam' ? settings.tone.exposure + 0.35 : settings.tone.exposure,
+            },
+            activeXml,
+            settings.xmlIntensity ?? 100
+          );
+          const fallbackTone =
+            mode === 'xpan' && activeXpanFilter.id !== 'xpan_normal'
+              ? mergeXpanFilmIntoTone(baseFallbackTone, activeXpanFilter)
+              : baseFallbackTone;
+          const applyCircleBokeh = (mode === 'foto' || mode === 'potret') && fotoBokeh > 0;
+          const applyCinemaBokeh = mode === 'sinematik' && settings.cinematicBokeh > 0;
+          dims = renderSourceToCanvas(mainCanvas, vid, {
+            zoom: digitalScaleRef.current,
+            aspectRatio: effectiveAspectRatio,
+            mirror: isMirror,
+            lut: activeLut,
+            lutIntensity: settings.lutIntensity,
+            tone: fallbackTone,
+            logProfile: settings.logProfile,
+            hdrPlus: settings.hdrPlus || Boolean(activeXml?.params.hdrBoost),
+            aiHdrBoost: false,
+            highlightDim: Math.min(
+              100,
+              settings.highlightDim +
+                (activeXml ? activeXml.params.highlightDim * ((settings.xmlIntensity ?? 100) / 100) : 0)
+            ),
+            sharpness: Math.min(
+              100,
+              settings.sharpness +
+                (activeXml ? activeXml.params.sharpness * ((settings.xmlIntensity ?? 100) / 100) : 0) +
+                (activeXpanFilter.sharpness || 0)
+            ),
+            isPortrait: applyCinemaBokeh || applyCircleBokeh || (isPortrait && settings.portraitLight !== 'natural'),
+            portraitLight: isPortrait ? settings.portraitLight : 'natural',
+            portraitAperture: applyCircleBokeh
+              ? Math.max(2.2, 12 - (fotoBokeh / 100) * 9.0)
+              : applyCinemaBokeh
+                ? Math.max(1.2, 12 - (settings.cinematicBokeh / 100) * 10.8)
+                : 12,
+            portraitFocusX: settings.cinematicFocusX ?? 0.5,
+            portraitFocusY: settings.cinematicFocusY ?? 0.48,
+            targetWidth: targetW,
+          });
+          frameValid = dims.width > 0 && !isCanvasNearlyBlack(mainCanvas);
+        }
+
+        // Real Flash Brightness exposure illumination lift (makes 10%–100% slider visibly effective on ALL phones!)
+        if (willFireFlash && frameValid) {
+          const pct = Math.max(10, Math.min(100, settings.flashBrightness ?? 75));
+          const gain = 0.84 + (pct / 100) * 0.48;
+          if (Math.abs(gain - 1) > 0.02) {
+            const tmpFlash = document.createElement('canvas');
+            try {
+              tmpFlash.width = mainCanvas.width;
+              tmpFlash.height = mainCanvas.height;
+              const fctx = tmpFlash.getContext('2d');
+              const mctx = mainCanvas.getContext('2d');
+              if (fctx && mctx) {
+                fctx.drawImage(mainCanvas, 0, 0);
+                mctx.save();
+                mctx.filter = `brightness(${gain.toFixed(3)})`;
+                mctx.drawImage(tmpFlash, 0, 0);
+                mctx.restore();
+                if (pct >= 70) {
+                  mctx.save();
+                  mctx.globalCompositeOperation = 'screen';
+                  mctx.fillStyle = `rgba(255, 248, 236, ${(((pct - 65) / 35) * 0.14).toFixed(3)})`;
+                  mctx.fillRect(0, 0, mainCanvas.width, mainCanvas.height);
+                  mctx.restore();
+                }
+              }
+            } catch {
+              // ignore if canvas filter unsupported
+            } finally {
+              tmpFlash.width = 0;
+              tmpFlash.height = 0;
+            }
+          }
+        }
+
+        // Apply fast LUT-based HDR HD+ / GCam iPhone 18 only when GPU WebGL did NOT already render it!
+        const gpuAlreadyHdr = Boolean(
+          useFreshGlCanvas &&
+            (settings.hdrPlus || settings.aiHdrBoost || settings.iphone18Hdr)
+        );
+        if (
+          !gpuAlreadyHdr &&
+          (settings.aiHdrBoost || settings.iphone18Hdr || (isLiveFinale && anyHdrOn)) &&
+          frameValid
+        ) {
+          applyComputationalHdrHd(mainCanvas, {
+            hdrBoost: true,
+            iphone18Hdr: settings.iphone18Hdr,
+            highlightDim: Math.max(18, settings.highlightDim),
+            sharpness: Math.max(isLiveFinale ? 32 : 22, settings.sharpness),
+            skipSharpen: Boolean(useFreshGlCanvas),
+          });
+        }
+
+        if (!frameValid) {
+          await new Promise((r) => setTimeout(r, 80));
+          dims = renderSourceToCanvas(mainCanvas, vid, {
+            zoom: digitalScaleRef.current,
+            aspectRatio: effectiveAspectRatio,
+            mirror: isMirror,
+            lut: undefined,
+            lutIntensity: 0,
+            tone: settings.tone,
+            logProfile: settings.logProfile,
+            hdrPlus: false,
+            targetWidth: targetW,
+          });
+        }
+
+        // Sleek Voidcam + Device Name watermark stamp (resizable 50%–200%!)
+        if (settings.showWatermark && dims.width > 0) {
+          const badges: string[] = [];
+          if (mode === 'xpan') {
+            badges.push(
+              activeXpanFilter.id !== 'xpan_normal'
+                ? `XPAN · ${activeXpanFilter.shortName.toUpperCase()}`
+                : 'XPAN'
+            );
+          }
+          if (settings.logProfile) badges.push('LOG');
+          if (anyHdrOn) badges.push('HDR+');
+          drawWatermarkStamp(mainCanvas, {
+            appName: 'VOIDCAM',
+            deviceName: activeDeviceName,
+            focalMm: zoomToFocalMm(currentZoom),
+            zoom: currentZoom,
+            badgeText: badges.join(' · ') || undefined,
+            timestamp: captureTs,
+            template: settings.watermarkTemplate,
+            showTime: settings.watermarkShowTime,
+            showLocation: settings.watermarkShowLocation,
+            showDay: settings.watermarkShowDay,
+            locationText: settings.watermarkCustomLocation,
+            language: settings.language,
+            glassAlpha: settings.watermarkGlassAlpha,
+            accentHex: accent.hex,
+            scale: Math.max(0.5, Math.min(2, (settings.watermarkScale || 100) / 100)),
+          });
+        }
+
+        stillPrepared = dims.width > 0;
+        return stillPrepared ? mainCanvas : null;
+      };
+
+      // Live Photo flash: scales smoothly with user's saved Kecepatan Flash & Kecerahan Flash settings!
       let liveClip: { blob: Blob; mimeType: string } | null = null;
       if (shouldLive) {
         setLiveRecProgress(true);
         notify(t.quick.processingLive);
-        liveClip = await recordSmoothLiveClip(Math.round(settings.liveDuration * 1000));
-        setLiveRecProgress(false);
-      }
-
-      // Real anti-blur multi-frame sharpest-frame capture (picks clearest frame on slight movement!)
-      if (glCanvas && webglActive && glCanvas.width > 10 && !isPortrait) {
-        mainCanvas.width = Math.min(targetW, Math.max(glCanvas.width, 1280));
-        mainCanvas.height = Math.round(
-          (mainCanvas.width * glCanvas.height) / Math.max(1, glCanvas.width)
+        const flashSpd = Math.max(0.4, Math.min(3.0, settings.flashSpeed || 1.0));
+        const flashWindowMs = willFireFlash
+          ? Math.min(5200, Math.round(2200 / flashSpd))
+          : 0;
+        const effectiveLiveMs = Math.max(
+          Math.round(settings.liveDuration * 1000),
+          flashWindowMs
         );
-        const burstSamples = settings.liteMode ? 1 : 4;
-        dims = await captureSharpestFrame(glCanvas, mainCanvas, burstSamples, 30);
-      }
-
-      if (dims.width === 0 || isCanvasNearlyBlack(mainCanvas)) {
-        dims = renderSourceToCanvas(mainCanvas, vid, {
-          zoom: digitalScaleRef.current,
-          aspectRatio: effectiveAspectRatio,
-          mirror: isMirror,
-          lut: activeLut,
-          lutIntensity: settings.lutIntensity,
-          tone: {
-            ...settings.tone,
-            exposure: mode === 'malam' ? settings.tone.exposure + 0.35 : settings.tone.exposure,
+        let flashTask: Promise<void> | null = null;
+        if (willFireFlash) {
+          if (camera.torchSupported) liveTorchActive = true;
+          flashTask = (async () => {
+            await new Promise((r) => setTimeout(r, 20));
+            await camera.runFlashSequence(
+              settings.flashMode,
+              (lit) => {
+                if (!camera.torchSupported) {
+                  setSoftFlashLit(lit);
+                }
+              },
+              {
+                isLive: true,
+                isLowLight,
+                speed: flashSpd,
+                brightness: settings.flashBrightness,
+              }
+            );
+          })();
+        }
+        liveClip = await recordSmoothLiveClip(effectiveLiveMs, async () => {
+          if (flashTask) {
+            await flashTask;
+            flashTask = null;
+          }
+          if (settings.shutterSound) playShutterSound('shutter');
+          return await buildFinalStillCanvas(true);
+        });
+        if (flashTask) {
+          await flashTask;
+        }
+        setLiveRecProgress(false);
+      } else if (willFireFlash) {
+        await camera.runFlashSequence(
+          settings.flashMode,
+          (lit) => {
+            if (!camera.torchSupported) {
+              setSoftFlashLit(lit);
+            }
           },
-          logProfile: settings.logProfile,
-          hdrPlus: settings.hdrPlus,
-          aiHdrBoost: false,
-          highlightDim: settings.highlightDim,
-          sharpness: settings.sharpness,
-          isPortrait,
-          portraitLight: settings.portraitLight,
-          portraitAperture: settings.portraitAperture,
-          portraitFocusX: settings.cinematicFocusX ?? 0.5,
-          portraitFocusY: settings.cinematicFocusY ?? 0.48,
-          targetWidth: targetW,
-        });
+          {
+            isLive: false,
+            isLowLight,
+            speed: settings.flashSpeed,
+            brightness: settings.flashBrightness,
+          }
+        );
+        await new Promise((r) => setTimeout(r, 30));
       }
 
-      // Apply vivid crisp HDR HD+ on photo capture OR at the finale of a Live Photo when HDR is ON!
-      if (
-        (settings.aiHdrBoost || (liveClip && anyHdrOn)) &&
-        dims.width > 0 &&
-        !isCanvasNearlyBlack(mainCanvas)
-      ) {
-        applyComputationalHdrHd(mainCanvas, {
-          hdrBoost: true,
-          highlightDim: Math.max(18, settings.highlightDim),
-          sharpness: Math.max(liveClip ? 38 : 26, settings.sharpness),
-        });
+      if (!shouldLive) {
+        if (settings.shutterSound) playShutterSound('shutter');
+        setFlashOverlay(true);
+        window.setTimeout(() => setFlashOverlay(false), 125);
       }
 
-      if (dims.width === 0 || isCanvasNearlyBlack(mainCanvas)) {
-        await new Promise((r) => setTimeout(r, 120));
-        dims = renderSourceToCanvas(mainCanvas, vid, {
-          zoom: digitalScaleRef.current,
-          aspectRatio: effectiveAspectRatio,
-          mirror: isMirror,
-          lut: undefined,
-          lutIntensity: 0,
-          tone: settings.tone,
-          logProfile: settings.logProfile,
-          hdrPlus: false,
-          targetWidth: targetW,
-        });
+      if (!stillPrepared) {
+        await buildFinalStillCanvas(Boolean(liveClip));
       }
 
-      const captureTs = Date.now();
-
-      // Sleek Voidcam + Device Name watermark stamp
-      if (settings.showWatermark && dims.width > 0) {
-        const badges: string[] = [];
-        if (mode === 'xpan') badges.push('XPAN');
-        if (settings.logProfile) badges.push('LOG');
-        if (anyHdrOn) badges.push('HDR+');
-        drawWatermarkStamp(mainCanvas, {
-          appName: 'VOIDCAM',
-          deviceName: activeDeviceName,
-          focalMm: zoomToFocalMm(currentZoom),
-          zoom: currentZoom,
-          badgeText: badges.join(' · ') || undefined,
-          timestamp: captureTs,
-          template: settings.watermarkTemplate,
-          showTime: settings.watermarkShowTime,
-          showLocation: settings.watermarkShowLocation,
-          showDay: settings.watermarkShowDay,
-          locationText: settings.watermarkCustomLocation,
-          language: settings.language,
-          glassAlpha: settings.watermarkGlassAlpha,
-          accentHex: accent.hex,
-        });
-      }
-
-      const dataUrl = mainCanvas.toDataURL('image/jpeg', 0.96);
+      const dataUrl = mainCanvas.toDataURL('image/jpeg', 0.93);
       if (!dataUrl || dataUrl === 'data:,' || dataUrl.length < 500) {
         throw new Error('empty_capture');
       }
 
       const media: CapturedMedia = {
-        id: `void_${captureTs}`,
+        id: `void_${captureTs}_${Math.floor(Math.random() * 1000)}`,
         type: liveClip ? 'live' : 'photo',
         mode,
         createdAt: captureTs,
@@ -1034,7 +1701,10 @@ export default function App() {
         focalLengthMm: zoomToFocalMm(currentZoom),
         resolutionLabel: mode === 'xpan' ? 'XPAN 65:24' : settings.photoResolution,
         aspectRatio: effectiveAspectRatio,
-        lutName: activeLut?.name || 'Original',
+        lutName:
+          mode === 'xpan' && activeXpanFilter.id !== 'xpan_normal'
+            ? `XPan · ${activeXpanFilter.name}`
+            : activeLut?.name || 'Original',
         ev: settings.tone.exposure,
         aperture: isPortrait ? settings.portraitAperture : undefined,
         portraitLight: isPortrait ? settings.portraitLight : undefined,
@@ -1043,33 +1713,46 @@ export default function App() {
         favorite: false,
       };
 
-      await saveMediaItem(media);
+      // Push into UI & run album blue ring immediately — persist to IndexedDB & gallery in background!
       setMediaItems((prev) => [media, ...prev]);
+      triggerAlbumSaveAnim();
+      void saveMediaItem(media).catch(() => {});
+      if (settings.autoSaveToGallery) {
+        void exportMediaToDeviceGallery(media);
+      }
       notify(
-        media.type === 'live'
-          ? anyHdrOn
-            ? t.quick.hdrSaved
-            : t.quick.liveSaved
-          : anyHdrOn
-            ? t.quick.hdrSaved
-            : t.quick.photoSaved
+        opts?.burstLabel
+          ? opts.burstLabel
+          : media.type === 'live'
+            ? anyHdrOn
+              ? t.quick.hdrSaved
+              : t.quick.liveSaved
+            : anyHdrOn
+              ? t.quick.hdrSaved
+              : t.quick.photoSaved
       );
     } catch {
       notify(t.quick.noCamTitle);
     } finally {
+      if (liveTorchActive) {
+        void camera.setTorch(false);
+      }
       setSoftFlashLit(false);
-      setCameraBlinkLit(false);
       setFlashOverlay(false);
       setLiveRecProgress(false);
       setIsCapturing(false);
     }
   }, [
+    accent.hex,
     activeDeviceName,
     activeLut,
     activeXml,
+    activeXpanFilter,
     camera,
     currentZoom,
+    directVideoActive,
     effectiveAspectRatio,
+    fotoBokeh,
     getRealVideoSource,
     isVideo,
     mode,
@@ -1084,6 +1767,28 @@ export default function App() {
     webglActive,
   ]);
 
+  // Guarantee microphone indicator turns off if the component unmounts mid-recording
+  useEffect(() => {
+    return () => {
+      if (recordMicStreamRef.current) {
+        recordMicStreamRef.current.getTracks().forEach((track) => track.stop());
+        recordMicStreamRef.current = null;
+      }
+      if (speedMicStreamRef.current) {
+        speedMicStreamRef.current.getTracks().forEach((track) => track.stop());
+        speedMicStreamRef.current = null;
+      }
+      if (speedAudioRecorderRef.current && speedAudioRecorderRef.current.state !== 'inactive') {
+        try {
+          speedAudioRecorderRef.current.stop();
+        } catch {
+          // ignore
+        }
+        speedAudioRecorderRef.current = null;
+      }
+    };
+  }, []);
+
   const stopVideoRecording = useCallback(() => {
     if (recordIntervalRef.current) {
       window.clearInterval(recordIntervalRef.current);
@@ -1093,157 +1798,569 @@ export default function App() {
       cancelAnimationFrame(recordRafRef.current);
       recordRafRef.current = null;
     }
+
+    // Real Slow-Mo / Time-lapse frame-paced export
+    const activeSpeedMode = speedModeRef.current;
+    if (activeSpeedMode !== 'none') {
+      if (speedCaptureTimerRef.current) {
+        window.clearInterval(speedCaptureTimerRef.current);
+        speedCaptureTimerRef.current = null;
+      }
+      speedModeRef.current = 'none';
+      setIsRecording(false);
+      if (settings.shutterSound) playShutterSound('videoStop');
+
+      const frames = speedFramesRef.current.slice();
+      speedFramesRef.current = [];
+      const dims = speedDimsRef.current;
+      const meta = speedMetaRef.current;
+      const factor = speedFactorRef.current;
+      const poster = speedPosterRef.current;
+
+      const audioRec = speedAudioRecorderRef.current;
+      const audioChunks = speedAudioChunksRef.current;
+      const audioMime = speedAudioMimeRef.current;
+      const speedMic = speedMicStreamRef.current;
+      speedAudioRecorderRef.current = null;
+      speedAudioChunksRef.current = [];
+      speedMicStreamRef.current = null;
+
+      const finalizeAudioBlob = async (): Promise<Blob | null> => {
+        try {
+          if (audioRec && audioRec.state !== 'inactive') {
+            await new Promise<void>((resolve) => {
+              let settled = false;
+              const done = () => {
+                if (!settled) {
+                  settled = true;
+                  resolve();
+                }
+              };
+              const prevOnStop = audioRec.onstop;
+              audioRec.onstop = (ev) => {
+                prevOnStop?.call(audioRec, ev);
+                done();
+              };
+              window.setTimeout(done, 600);
+              try {
+                audioRec.stop();
+              } catch {
+                done();
+              }
+            });
+          }
+          if (audioChunks.length > 0) {
+            const blob = new Blob(audioChunks, { type: audioRec?.mimeType || audioMime });
+            return blob.size > 400 ? blob : null;
+          }
+          return null;
+        } finally {
+          if (speedMic) {
+            speedMic.getTracks().forEach((track) => track.stop());
+          }
+        }
+      };
+
+      if (frames.length === 0 || dims.width < 16) {
+        void finalizeAudioBlob();
+        notify(t.quick.noCamTitle);
+        return;
+      }
+
+      setIsProcessingVideo(true);
+      notify(
+        activeSpeedMode === 'slomo'
+          ? `Memproses Slow-Mo ${factor}×...`
+          : `Merender Selang Waktu ${factor}×...`
+      );
+      void (async () => {
+        try {
+          const audioBlob = await finalizeAudioBlob();
+          const encoded = await encodeSpeedVideoFromFrames({
+            frames,
+            mode: activeSpeedMode,
+            fps: 30,
+            slomoSpeed: factor === 0.125 ? 0.125 : factor === 0.25 ? 0.25 : 0.5,
+            speedFactor: factor,
+            width: dims.width,
+            height: dims.height,
+            audioBlob,
+            onProgress: (pct) => {
+              if (pct === 25 || pct === 50 || pct === 75 || pct === 95) {
+                notify(
+                  activeSpeedMode === 'slomo'
+                    ? `Memproses Slow-Mo ${pct}%...`
+                    : `Merender Selang Waktu ${pct}%...`
+                );
+              }
+            },
+          });
+          if (!encoded) {
+            notify(
+              settings.language === 'id'
+                ? 'Gagal memproses video, coba rekam ulang'
+                : 'Failed to process video'
+            );
+            return;
+          }
+          const item: CapturedMedia = {
+            id: `vid_${Date.now()}`,
+            type: 'video',
+            mode: activeSpeedMode,
+            createdAt: Date.now(),
+            dataUrl: poster,
+            videoBlob: encoded.blob,
+            videoMimeType: encoded.mimeType,
+            videoDurationSec: encoded.durationSec,
+            videoFps: 30,
+            stabilizerMode: meta.stabilizerMode,
+            deviceName: meta.deviceName,
+            width: dims.width,
+            height: dims.height,
+            zoom: meta.zoom,
+            focalLengthMm: meta.focalMm,
+            resolutionLabel:
+              activeSpeedMode === 'slomo'
+                ? `Slo-Mo ${factor}×`
+                : `Timelapse ${factor}×`,
+            aspectRatio: meta.aspectRatio,
+            lutName: meta.lutName,
+            ev: meta.ev,
+            logProfile: meta.logProfile,
+            favorite: false,
+          };
+          await saveMediaItem(item);
+          setMediaItems((prev) => [item, ...prev]);
+          triggerAlbumSaveAnim();
+          if (settings.autoSaveToGallery) {
+            void exportMediaToDeviceGallery(item);
+          }
+          notify(
+            activeSpeedMode === 'slomo'
+              ? `Slow-Mo ${factor}× tersimpan!`
+              : `Selang Waktu ${factor}× tersimpan!`
+          );
+        } finally {
+          frames.length = 0;
+          setIsProcessingVideo(false);
+        }
+      })();
+      return;
+    }
+
     if (recorderRef.current && recorderRef.current.state !== 'inactive') {
       recorderRef.current.stop();
+    } else if (recordMicStreamRef.current) {
+      recordMicStreamRef.current.getTracks().forEach((track) => track.stop());
+      recordMicStreamRef.current = null;
     }
     setIsRecording(false);
     if (settings.shutterSound) playShutterSound('videoStop');
-  }, [settings.shutterSound]);
+  }, [notify, settings.autoSaveToGallery, settings.language, settings.shutterSound, t.quick.noCamTitle]);
 
-  const startVideoRecording = useCallback(() => {
-    const vid = getRealVideoSource();
-    if (!vid) {
-      notify(t.quick.noCamTitle);
-      return;
-    }
-    if (typeof MediaRecorder === 'undefined') {
-      notify('MediaRecorder unavailable on this browser');
-      return;
-    }
+  const startVideoRecording = useCallback(async () => {
+    if (isStartingRecordRef.current || isRecordingRef.current) return;
+    isStartingRecordRef.current = true;
+    try {
+      const vid = getRealVideoSource();
+      if (!vid) {
+        notify(t.quick.noCamTitle);
+        return;
+      }
+      if (typeof MediaRecorder === 'undefined') {
+        notify('MediaRecorder unavailable on this browser');
+        return;
+      }
 
-    const targetDims = getVideoTargetDims(settings.videoResSize);
-    const fps = mode === 'slomo' ? 24 : mode === 'waktu' ? 12 : settings.videoFps;
-    const glCanvas = glCanvasRef.current;
+      const micStream = await requestMicStream();
+      if (micStream) {
+        setMicPermission('granted');
+      } else {
+        setMicPermission('denied');
+        notify(
+          settings.language === 'id'
+            ? 'Mikrofon tidak diizinkan — merekam tanpa suara'
+            : 'Microphone unavailable — recording without audio'
+        );
+      }
 
-    let streamCanvas: HTMLCanvasElement;
-    if (glCanvas && webglActive && glCanvas.width > 10) {
-      streamCanvas = glCanvas;
-    } else {
-      const fb = document.createElement('canvas');
-      recordFallbackCanvasRef.current = fb;
-      renderSourceToCanvas(fb, vid, {
-        zoom: digitalScaleRef.current,
-        aspectRatio: effectiveAspectRatio,
-        mirror: camera.facingMode === 'user',
-        lut: activeLut,
-        lutIntensity: settings.lutIntensity,
-        tone: settings.tone,
-        logProfile: settings.logProfile,
-        hdrPlus: settings.hdrPlus,
-        highlightDim: settings.highlightDim,
-        sharpness: settings.sharpness,
-        targetWidth: Math.min(targetDims.width, 1280),
-      });
-      streamCanvas = fb;
+      const liveVid = getRealVideoSource();
+      if (!liveVid) {
+        micStream?.getTracks().forEach((track) => track.stop());
+        notify(t.quick.noCamTitle);
+        return;
+      }
 
-      const drawFb = () => {
-        if (!recorderRef.current || recorderRef.current.state === 'inactive') return;
-        const curVid = getRealVideoSource();
-        if (curVid && recordFallbackCanvasRef.current) {
-          renderSourceToCanvas(recordFallbackCanvasRef.current, curVid, {
-            zoom: digitalScaleRef.current,
-            aspectRatio: effectiveAspectRatio,
-            mirror: camera.facingMode === 'user',
-            lut: activeLut,
-            lutIntensity: settings.lutIntensity,
-            tone: settings.tone,
-            logProfile: settings.logProfile,
-            hdrPlus: settings.hdrPlus,
-            highlightDim: settings.highlightDim,
-            sharpness: settings.sharpness,
-            targetWidth: Math.min(targetDims.width, 1280),
-          });
+      const targetDims = getVideoTargetDims(settings.videoResSize);
+      const glCanvas = glCanvasRef.current;
+
+      // Genuine Slow-Mo (0.5× / 0.25×) & Time-lapse (2× / 4× / 8× / 15×) super-light frame-capture pipeline
+      if (mode === 'slomo' || mode === 'waktu') {
+        const capCanvas = document.createElement('canvas');
+        const maxCapW = settings.liteMode ? 540 : 720;
+        const evenTargetW = Math.max(160, Math.min(targetDims.width, maxCapW) & ~1);
+        const initialDims = renderSourceToCanvas(capCanvas, liveVid, {
+          zoom: digitalScaleRef.current,
+          aspectRatio: effectiveAspectRatio,
+          mirror: camera.facingMode === 'user' && settings.mirrorSelfie,
+          lut: activeLut,
+          lutIntensity: settings.lutIntensity,
+          tone: settings.tone,
+          logProfile: settings.logProfile,
+          hdrPlus: settings.hdrPlus,
+          highlightDim: settings.highlightDim,
+          sharpness: settings.sharpness,
+          targetWidth: evenTargetW,
+        });
+        if (initialDims.width < 16) {
+          micStream?.getTracks().forEach((track) => track.stop());
+          notify(t.quick.noCamTitle);
+          return;
         }
+        const posterDataUrl = capCanvas.toDataURL('image/jpeg', 0.8);
+        const evenW = Math.max(160, capCanvas.width & ~1);
+        const evenH = Math.max(120, capCanvas.height & ~1);
+        if (capCanvas.width !== evenW || capCanvas.height !== evenH) {
+          capCanvas.width = evenW;
+          capCanvas.height = evenH;
+        }
+
+        speedModeRef.current = mode;
+        speedFramesRef.current = [];
+        speedCaptureBusyRef.current = false;
+        speedDimsRef.current = { width: evenW, height: evenH };
+        speedFactorRef.current = mode === 'slomo' ? slomoSpeed : timelapseSpeed;
+        speedPosterRef.current = posterDataUrl;
+        speedMetaRef.current = {
+          lutName: activeLut?.name || 'Original',
+          ev: settings.tone.exposure,
+          logProfile: settings.logProfile,
+          stabilizerMode: settings.stabilizerMode,
+          deviceName: activeDeviceName,
+          zoom: currentZoom,
+          focalMm: zoomToFocalMm(currentZoom),
+          resolutionLabel: getVideoResLabel(settings.videoResSize, settings.videoFps),
+          aspectRatio: effectiveAspectRatio,
+          videoFps: settings.videoFps,
+        };
+
+        // Record microphone audio in parallel to speed-shift & mux on export
+        speedMicStreamRef.current = micStream;
+        speedAudioRecorderRef.current = null;
+        const speedAudioChunks: BlobPart[] = [];
+        speedAudioChunksRef.current = speedAudioChunks;
+        if (micStream) {
+          try {
+            const audioMime = pickSupportedAudioMimeType();
+            speedAudioMimeRef.current = audioMime;
+            let audioRec: MediaRecorder;
+            try {
+              audioRec = new MediaRecorder(micStream, {
+                mimeType: audioMime,
+                audioBitsPerSecond: 160_000,
+              });
+            } catch {
+              audioRec = new MediaRecorder(micStream);
+            }
+            speedAudioMimeRef.current = audioRec.mimeType || audioMime;
+            audioRec.ondataavailable = (e) => {
+              if (e.data && e.data.size > 0) speedAudioChunks.push(e.data);
+            };
+            audioRec.start(500);
+            speedAudioRecorderRef.current = audioRec;
+          } catch {
+            micStream.getTracks().forEach((track) => track.stop());
+            speedMicStreamRef.current = null;
+            speedAudioRecorderRef.current = null;
+          }
+        }
+
+        const maxFrames =
+          mode === 'slomo'
+            ? slomoSpeed === 0.125
+              ? 120
+              : slomoSpeed === 0.25
+                ? 180
+                : 240
+            : 260;
+        const intervalMs =
+          mode === 'slomo'
+            ? 33
+            : Math.max(66, Math.round((timelapseSpeed * 1000) / 30));
+
+        const grabFrame = () => {
+          if (speedModeRef.current === 'none' || speedCaptureBusyRef.current) return;
+          if (speedFramesRef.current.length >= maxFrames) return;
+          const curVid = getRealVideoSource();
+          if (!curVid) return;
+          speedCaptureBusyRef.current = true;
+
+          const curGl = glCanvasRef.current;
+          if (
+            curGl &&
+            webglActive &&
+            glCanvasFreshRef.current &&
+            !directVideoActive &&
+            curGl.width > 10
+          ) {
+            const ctx = capCanvas.getContext('2d', { alpha: false });
+            ctx?.drawImage(curGl, 0, 0, evenW, evenH);
+          } else {
+            renderSourceToCanvas(capCanvas, curVid, {
+              zoom: digitalScaleRef.current,
+              aspectRatio: effectiveAspectRatio,
+              mirror: camera.facingMode === 'user' && settings.mirrorSelfie,
+              lut: activeLut,
+              lutIntensity: settings.lutIntensity,
+              tone: settings.tone,
+              logProfile: settings.logProfile,
+              hdrPlus: settings.hdrPlus,
+              highlightDim: settings.highlightDim,
+              sharpness: settings.sharpness,
+              targetWidth: evenW,
+            });
+          }
+
+          capCanvas.toBlob(
+            (blob) => {
+              speedCaptureBusyRef.current = false;
+              if (blob && blob.size > 200 && speedModeRef.current !== 'none') {
+                speedFramesRef.current.push(blob);
+              }
+            },
+            'image/jpeg',
+            0.8
+          );
+        };
+
+        grabFrame();
+        speedCaptureTimerRef.current = window.setInterval(grabFrame, intervalMs);
+        recordStartRef.current = Date.now();
+        setIsRecording(true);
+        setRecordingSec(0);
+        if (settings.shutterSound) playShutterSound('videoStart');
+        recordIntervalRef.current = window.setInterval(() => {
+          setRecordingSec(Math.floor((Date.now() - recordStartRef.current) / 1000));
+        }, 300);
+        return;
+      }
+
+      const fps = settings.videoFps;
+      let streamCanvas: HTMLCanvasElement;
+      if (
+        glCanvas &&
+        webglActive &&
+        glCanvasFreshRef.current &&
+        !directVideoActive &&
+        glCanvas.width > 10
+      ) {
+        streamCanvas = glCanvas;
+      } else {
+        const fb = document.createElement('canvas');
+        recordFallbackCanvasRef.current = fb;
+        renderSourceToCanvas(fb, liveVid, {
+          zoom: digitalScaleRef.current,
+          aspectRatio: effectiveAspectRatio,
+          mirror: camera.facingMode === 'user' && settings.mirrorSelfie,
+          lut: activeLut,
+          lutIntensity: settings.lutIntensity,
+          tone: settings.tone,
+          logProfile: settings.logProfile,
+          hdrPlus: settings.hdrPlus,
+          highlightDim: settings.highlightDim,
+          sharpness: settings.sharpness,
+          targetWidth: Math.min(targetDims.width, 1280),
+        });
+        streamCanvas = fb;
+
+        let lastFbTime = -1;
+        const drawFb = () => {
+          if (!recorderRef.current || recorderRef.current.state === 'inactive') return;
+          const curVid = getRealVideoSource();
+          if (curVid && recordFallbackCanvasRef.current && curVid.currentTime !== lastFbTime) {
+            lastFbTime = curVid.currentTime;
+            renderSourceToCanvas(recordFallbackCanvasRef.current, curVid, {
+              zoom: digitalScaleRef.current,
+              aspectRatio: effectiveAspectRatio,
+              mirror: camera.facingMode === 'user' && settings.mirrorSelfie,
+              lut: activeLut,
+              lutIntensity: settings.lutIntensity,
+              tone: settings.tone,
+              logProfile: settings.logProfile,
+              hdrPlus: settings.hdrPlus,
+              highlightDim: settings.highlightDim,
+              sharpness: settings.sharpness,
+              targetWidth: Math.min(targetDims.width, 960),
+            });
+          }
+          recordRafRef.current = requestAnimationFrame(drawFb);
+        };
         recordRafRef.current = requestAnimationFrame(drawFb);
+      }
+
+      const posterDataUrl = streamCanvas.toDataURL('image/jpeg', 0.74);
+      const outW = streamCanvas.width;
+      const outH = streamCanvas.height;
+
+      if (typeof streamCanvas.captureStream !== 'function') {
+        micStream?.getTracks().forEach((track) => track.stop());
+        if (recordRafRef.current) {
+          cancelAnimationFrame(recordRafRef.current);
+          recordRafRef.current = null;
+        }
+        notify(
+          settings.language === 'id'
+            ? 'Perangkat ini belum mendukung rekam video web'
+            : 'Canvas recording unsupported on this browser'
+        );
+        return;
+      }
+
+      const stream = streamCanvas.captureStream(fps);
+      if (micStream) {
+        micStream.getAudioTracks().forEach((track) => stream.addTrack(track));
+      }
+      recordMicStreamRef.current = micStream;
+      const hasAudio = stream.getAudioTracks().length > 0;
+      const mimeType = pickSupportedVideoMimeType(hasAudio);
+      const bitrate =
+        settings.videoResSize === '8K'
+          ? 18_000_000
+          : settings.videoResSize === '4K'
+            ? 14_000_000
+            : settings.videoResSize === '2K'
+              ? 10_500_000
+              : 8_000_000;
+
+      let recorder: MediaRecorder;
+      try {
+        recorder = new MediaRecorder(stream, {
+          mimeType,
+          videoBitsPerSecond: bitrate,
+          ...(hasAudio ? { audioBitsPerSecond: 160_000 } : {}),
+        });
+      } catch {
+        recorder = new MediaRecorder(stream);
+      }
+      recordChunksRef.current = [];
+      recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) recordChunksRef.current.push(e.data);
       };
-      recordRafRef.current = requestAnimationFrame(drawFb);
+
+      const savedMime = recorder.mimeType || mimeType;
+      recordStartRef.current = Date.now();
+      recorder.onstop = async () => {
+        if (recordMicStreamRef.current) {
+          recordMicStreamRef.current.getTracks().forEach((track) => track.stop());
+          recordMicStreamRef.current = null;
+        } else if (micStream) {
+          micStream.getTracks().forEach((track) => track.stop());
+        }
+        const durationSec = Math.max(0.5, (Date.now() - recordStartRef.current) / 1000);
+        const blob = new Blob(recordChunksRef.current, { type: savedMime });
+        const item: CapturedMedia = {
+          id: `vid_${Date.now()}`,
+          type: 'video',
+          mode,
+          createdAt: Date.now(),
+          dataUrl: posterDataUrl,
+          videoBlob: blob,
+          videoMimeType: savedMime,
+          videoDurationSec: durationSec,
+          videoFps: settings.videoFps,
+          stabilizerMode: settings.stabilizerMode,
+          deviceName: activeDeviceName,
+          width: outW,
+          height: outH,
+          zoom: currentZoom,
+          focalLengthMm: zoomToFocalMm(currentZoom),
+          resolutionLabel: getVideoResLabel(settings.videoResSize, settings.videoFps),
+          aspectRatio: effectiveAspectRatio,
+          lutName: activeLut?.name || 'Original',
+          ev: settings.tone.exposure,
+          logProfile: settings.logProfile,
+          favorite: false,
+        };
+        await saveMediaItem(item);
+        setMediaItems((prev) => [item, ...prev]);
+        triggerAlbumSaveAnim();
+        if (settings.autoSaveToGallery) {
+          void exportMediaToDeviceGallery(item);
+        }
+        notify(t.quick.videoSaved);
+      };
+
+      try {
+        recorderRef.current = recorder;
+        recorder.start(500);
+      } catch {
+        if (recordMicStreamRef.current) {
+          recordMicStreamRef.current.getTracks().forEach((track) => track.stop());
+          recordMicStreamRef.current = null;
+        }
+        if (recordRafRef.current) {
+          cancelAnimationFrame(recordRafRef.current);
+          recordRafRef.current = null;
+        }
+        recorderRef.current = null;
+        notify(
+          settings.language === 'id'
+            ? 'Gagal memulai perekaman video'
+            : 'Failed to start video recording'
+        );
+        return;
+      }
+
+      setIsRecording(true);
+      setRecordingSec(0);
+      if (settings.shutterSound) playShutterSound('videoStart');
+
+      recordIntervalRef.current = window.setInterval(() => {
+        setRecordingSec(Math.floor((Date.now() - recordStartRef.current) / 1000));
+      }, 300);
+    } finally {
+      isStartingRecordRef.current = false;
     }
-
-    const posterDataUrl = streamCanvas.toDataURL('image/jpeg', 0.78);
-    const outW = streamCanvas.width;
-    const outH = streamCanvas.height;
-
-    const stream = streamCanvas.captureStream(fps);
-    const mimeType = pickSupportedVideoMimeType();
-    const bitrate =
-      settings.videoResSize === '8K'
-        ? 11_000_000
-        : settings.videoResSize === '4K'
-          ? 9_000_000
-          : settings.videoResSize === '2K'
-            ? 6_500_000
-            : 4_500_000;
-
-    const recorder = new MediaRecorder(stream, {
-      mimeType,
-      videoBitsPerSecond: bitrate,
-    });
-    recordChunksRef.current = [];
-    recorder.ondataavailable = (e) => {
-      if (e.data && e.data.size > 0) recordChunksRef.current.push(e.data);
-    };
-
-    recordStartRef.current = Date.now();
-    recorder.onstop = async () => {
-      const durationSec = Math.max(0.5, (Date.now() - recordStartRef.current) / 1000);
-      const blob = new Blob(recordChunksRef.current, { type: mimeType });
-      const item: CapturedMedia = {
-        id: `vid_${Date.now()}`,
-        type: 'video',
-        mode,
-        createdAt: Date.now(),
-        dataUrl: posterDataUrl,
-        videoBlob: blob,
-        videoMimeType: mimeType,
-        videoDurationSec: durationSec,
-        videoFps: settings.videoFps,
-        stabilizerMode: settings.stabilizerMode,
-        deviceName: activeDeviceName,
-        width: outW,
-        height: outH,
-        zoom: currentZoom,
-        focalLengthMm: zoomToFocalMm(currentZoom),
-        resolutionLabel: getVideoResLabel(settings.videoResSize, settings.videoFps),
-        aspectRatio: effectiveAspectRatio,
-        lutName: activeLut?.name || 'Original',
-        ev: settings.tone.exposure,
-        logProfile: settings.logProfile,
-        favorite: false,
-      };
-      await saveMediaItem(item);
-      setMediaItems((prev) => [item, ...prev]);
-      notify(t.quick.videoSaved);
-    };
-
-    recorderRef.current = recorder;
-    recorder.start(250);
-    setIsRecording(true);
-    setRecordingSec(0);
-    if (settings.shutterSound) playShutterSound('videoStart');
-
-    recordIntervalRef.current = window.setInterval(() => {
-      setRecordingSec(Math.floor((Date.now() - recordStartRef.current) / 1000));
-    }, 300);
   }, [
     activeDeviceName,
     activeLut,
     camera.facingMode,
     currentZoom,
+    directVideoActive,
     effectiveAspectRatio,
     getRealVideoSource,
     mode,
     notify,
     settings,
+    slomoSpeed,
     t.quick.noCamTitle,
     t.quick.videoSaved,
+    timelapseSpeed,
     webglActive,
   ]);
 
+  const triggerPhotoBurstOrSingle = useCallback(async () => {
+    const count = !settings.livePhoto && settings.burstCount > 1 ? settings.burstCount : 1;
+    if (count === 1) {
+      await executePhotoOrLiveCapture();
+      return;
+    }
+    for (let i = 0; i < count; i++) {
+      await executePhotoOrLiveCapture({
+        burstLabel: `Burst ${i + 1}/${count}`,
+        skipLive: true,
+      });
+      if (i < count - 1) {
+        await new Promise((r) => setTimeout(r, 180));
+      }
+    }
+  }, [executePhotoOrLiveCapture, settings.burstCount, settings.livePhoto]);
+
   const handleShutter = useCallback(() => {
-    if (isCapturing || countdown !== null) return;
+    if (isCapturing || isProcessingVideo || countdown !== null) return;
     if (isVideo) {
       if (isRecording) stopVideoRecording();
-      else startVideoRecording();
+      else void startVideoRecording();
       return;
     }
 
@@ -1256,7 +2373,7 @@ export default function App() {
         if (left <= 0) {
           window.clearInterval(iv);
           setCountdown(null);
-          executePhotoOrLiveCapture();
+          void triggerPhotoBurstOrSingle();
         } else {
           setCountdown(left);
           if (settings.shutterSound) playShutterSound('tick');
@@ -1265,25 +2382,36 @@ export default function App() {
       return;
     }
 
-    executePhotoOrLiveCapture();
+    void triggerPhotoBurstOrSingle();
   }, [
     countdown,
-    executePhotoOrLiveCapture,
     isCapturing,
+    isProcessingVideo,
     isRecording,
     isVideo,
     settings.shutterSound,
     settings.timerSec,
     startVideoRecording,
     stopVideoRecording,
+    triggerPhotoBurstOrSingle,
   ]);
 
-  // Hardware Volume Button Shutter (captures photo or toggles video recording!)
+  // Hardware Volume Button & Bluetooth Shutter Remote (capture-phase, repeat-guarded!)
+  const handleShutterRef = useRef(handleShutter);
+  handleShutterRef.current = handleShutter;
+
   useEffect(() => {
     if (!settings.volumeShutter) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat) return;
       const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
+      if (
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable)
+      ) {
         return;
       }
       const code = e.keyCode || e.which;
@@ -1292,20 +2420,26 @@ export default function App() {
         e.key === 'AudioVolumeDown' ||
         e.key === 'VolumeUp' ||
         e.key === 'VolumeDown' ||
+        e.key === 'Camera' ||
+        e.key === 'CameraFocus' ||
+        e.code === 'AudioVolumeUp' ||
+        e.code === 'AudioVolumeDown' ||
         code === 175 ||
         code === 174 ||
         code === 24 ||
-        code === 25;
+        code === 25 ||
+        (code === 27 && e.key !== 'Escape');
       if (isVolumeKey) {
         e.preventDefault();
+        e.stopPropagation();
         if (!drawerOpen && !galleryOpen && !welcomeOpen) {
-          handleShutter();
+          handleShutterRef.current();
         }
       }
     };
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [drawerOpen, galleryOpen, handleShutter, settings.volumeShutter, welcomeOpen]);
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [drawerOpen, galleryOpen, settings.volumeShutter, welcomeOpen]);
 
   // Real-time mini luminance histogram in Pro Optical mode (paused in Lite / Reduce FX / menu / recording)
   useEffect(() => {
@@ -1314,6 +2448,7 @@ export default function App() {
       settings.liteMode ||
       settings.reduceMotionEffects ||
       drawerOpen ||
+      galleryOpen ||
       isRecording
     ) {
       return;
@@ -1360,11 +2495,12 @@ export default function App() {
       } catch {
         // ignore transient draw
       }
-    }, 340);
+    }, 500);
 
     return () => window.clearInterval(timer);
   }, [
     drawerOpen,
+    galleryOpen,
     getRealVideoSource,
     isRecording,
     settings.liteMode,
@@ -1396,8 +2532,8 @@ export default function App() {
     const xPct = Math.min(84, Math.max(16, ((e.clientX - rect.left) / rect.width) * 100));
     const yPct = Math.min(82, Math.max(16, ((e.clientY - rect.top) / rect.height) * 100));
     setFocusPoint({ x: xPct, y: yPct });
-    // Move optical bokeh focal plane directly to the tapped point in Sinematik & Potret modes!
-    if (mode === 'sinematik' || mode === 'potret') {
+    // Move optical bokeh focal plane directly to the tapped point in Sinematik, Foto & Potret Bokeh modes!
+    if (mode === 'sinematik' || ((mode === 'foto' || mode === 'potret') && fotoBokeh > 0)) {
       updateSettings({
         cinematicFocusX: Number((xPct / 100).toFixed(3)),
         cinematicFocusY: Number((yPct / 100).toFixed(3)),
@@ -1493,30 +2629,30 @@ export default function App() {
     setDrawerOpen(true);
   };
 
-  const handleImportLut = async (lut: LutPreset) => {
-    await saveCustomLut(lut);
-    setCustomLuts((prev) => [lut, ...prev]);
+  const handleImportLut = (lut: LutPreset) => {
+    setCustomLuts((prev) => [lut, ...prev.filter((l) => l.id !== lut.id)]);
+    void saveCustomLut(lut);
   };
 
   const handleDeleteLut = async (id: string) => {
-    await deleteCustomLut(id);
     setCustomLuts((prev) => prev.filter((l) => l.id !== id));
     if (settings.activeLutId === id) {
       updateSettings({ activeLutId: 'original' });
     }
+    await deleteCustomLut(id);
   };
 
-  const handleImportXml = async (xml: GcamXmlConfig) => {
-    await saveCustomXml(xml);
-    setXmlConfigs((prev) => [xml, ...prev]);
+  const handleImportXml = (xml: GcamXmlConfig) => {
+    setXmlConfigs((prev) => [xml, ...prev.filter((x) => x.id !== xml.id)]);
+    void saveCustomXml(xml);
   };
 
   const handleDeleteXml = async (id: string) => {
-    await deleteCustomXml(id);
     setXmlConfigs((prev) => prev.filter((x) => x.id !== id));
     if (settings.activeXmlId === id) {
       updateSettings({ activeXmlId: null });
     }
+    await deleteCustomXml(id);
   };
 
   const handleToggleFavorite = async (id: string) => {
@@ -1532,9 +2668,19 @@ export default function App() {
     setMediaItems((prev) => prev.filter((m) => m.id !== id));
   };
 
+  const handleDeleteManyMedia = async (ids: string[]) => {
+    if (!ids.length) return;
+    const idSet = new Set(ids);
+    await Promise.all(ids.map((id) => deleteMediaItem(id)));
+    setMediaItems((prev) => prev.filter((m) => !idSet.has(m.id)));
+  };
+
   const handleSaveEditedCopy = async (copy: CapturedMedia) => {
     await saveMediaItem(copy);
     setMediaItems((prev) => [copy, ...prev]);
+    if (settings.autoSaveToGallery) {
+      void exportMediaToDeviceGallery(copy);
+    }
   };
 
   const latestMedia = mediaItems[0] || null;
@@ -1571,7 +2717,10 @@ export default function App() {
             autoPlay
             playsInline
             muted
-            className={`absolute inset-0 h-full w-full ${
+            controls={false}
+            disablePictureInPicture
+            disableRemotePlayback
+            className={`void-viewfinder-video absolute inset-0 h-full w-full will-change-transform ${
               effectiveAspectRatio === 'xpan' ||
               effectiveAspectRatio === '4:3' ||
               effectiveAspectRatio === '1:1' ||
@@ -1585,14 +2734,14 @@ export default function App() {
             }`}
             style={{
               filter: directVideoActive ? 'none' : previewCssFilter,
-              transform: `${camera.facingMode === 'user' ? 'scaleX(-1) ' : ''}scale(${displayDigitalScale})`,
+              transform: `${camera.facingMode === 'user' && settings.mirrorSelfie ? 'scaleX(-1) ' : ''}scale(${displayDigitalScale}) translateZ(0)`,
             }}
           />
 
           {/* 60fps GPU WebGL Processed Live Stream (real LUT .cube + LOG + 360° Lock + Highlight Dim + Sharpen!) */}
           <canvas
             ref={glCanvasRef}
-            className={`absolute inset-0 h-full w-full ${
+            className={`absolute inset-0 h-full w-full will-change-transform ${
               effectiveAspectRatio === 'xpan' ||
               effectiveAspectRatio === '4:3' ||
               effectiveAspectRatio === '1:1' ||
@@ -1604,6 +2753,7 @@ export default function App() {
                 ? 'opacity-100'
                 : 'pointer-events-none opacity-0'
             }`}
+            style={{ transform: 'translateZ(0)' }}
           />
 
           {/* Honest Real-Camera Required Screen */}
@@ -1641,10 +2791,7 @@ export default function App() {
             </div>
           )}
 
-          {/* Soft camera blink pulse layer synchronized with 1x/2x/3x Live flash */}
-          {cameraBlinkLit && (
-            <div className="animate-camera-blink pointer-events-none absolute inset-0 z-30 bg-amber-50/45" />
-          )}
+          {/* Zero screen blink overlay during flash */}
 
           {/* XPan 65:24 iconic panoramic letterbox frame */}
           {camera.isLiveCamera && camera.hasVideoFrame && effectiveAspectRatio === 'xpan' && (
@@ -1758,8 +2905,19 @@ export default function App() {
                     ? 'XPAN 65:24'
                     : effectiveAspectRatio.toUpperCase()}
                 {settings.logProfile ? ' · LOG' : ''}
-                {settings.aiHdrBoost ? ' · HDR+' : ''}
+                {settings.iphone18Hdr
+                  ? ' · HDR i18'
+                  : settings.aiHdrBoost
+                    ? ' · HDR+'
+                    : ''}
+                {settings.aeLock ? ' · AE-L' : ''}
+                {settings.focusPeaking ? ' · PEAK' : ''}
               </span>
+              {mode === 'xpan' && activeXpanFilter.id !== 'xpan_normal' && (
+                <span className="text-[10px] font-semibold text-amber-300">
+                  FILM · {activeXpanFilter.name}
+                </span>
+              )}
               {activeLut.id !== 'original' && (
                 <button
                   type="button"
@@ -2009,11 +3167,66 @@ export default function App() {
                 )}
               </div>
             )}
+            {/* Soft Small-Circle Bokeh Toggle in Photo & Portrait modes */}
+            {(mode === 'foto' || mode === 'potret') && (
+              <div className="relative h-11 w-11">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const steps = [0, 40, 65, 90];
+                    const nextIdx = (steps.indexOf(fotoBokeh) + 1) % steps.length;
+                    const nextVal = steps[nextIdx];
+                    setFotoBokeh(nextVal);
+                    notify(
+                      nextVal === 0
+                        ? 'Bokeh Lingkaran: Off'
+                        : `Bokeh Lingkaran: ${nextVal}%`
+                    );
+                  }}
+                  className="liquid-glass flex h-11 w-11 items-center justify-center rounded-full text-white"
+                  style={
+                    fotoBokeh > 0
+                      ? { color: accent.hex, borderColor: accent.hex }
+                      : undefined
+                  }
+                  title="Bokeh Lingkaran Lembut"
+                  aria-label="Bokeh Lingkaran Lembut"
+                >
+                  <Aperture className="h-4 w-4" />
+                </button>
+                {fotoBokeh > 0 && (
+                  <span className="font-mono-num pointer-events-none absolute -bottom-1 -right-1 rounded-full border border-white/30 bg-black/90 px-1 text-[8px] font-bold text-white shadow">
+                    {fotoBokeh}%
+                  </span>
+                )}
+              </div>
+            )}
           </div>
           )}
 
+          {/* Slim Left-Edge Volume-Spot Thumb Shutter (toggleable ON/OFF in Camera settings) */}
+          {!hideControls && camera.isLiveCamera && settings.showSideShutter && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                handleShutter();
+              }}
+              onTouchStart={(e) => e.stopPropagation()}
+              onTouchEnd={(e) => e.stopPropagation()}
+              disabled={isCapturing}
+              title={settings.language === 'id' ? 'Tombol Samping / Volume untuk Foto' : 'Side Volume Shutter'}
+              aria-label={settings.language === 'id' ? 'Tombol Samping untuk Foto' : 'Side Shutter'}
+              className="liquid-glass-subtle absolute left-0 top-[44%] z-20 flex h-24 w-7 -translate-y-1/2 flex-col items-center justify-center gap-1 rounded-r-2xl border-l-0 text-white/90 active:scale-95 disabled:opacity-50"
+            >
+              <span className="h-5 w-[2px] rounded-full bg-white/55" />
+              <Camera className="h-3 w-3" style={{ color: isRecording ? '#fb7185' : accent.hex }} />
+              <span className="h-5 w-[2px] rounded-full bg-white/55" />
+            </button>
+          )}
+
           {flashOverlay && (
-            <div className="animate-shutter-flash pointer-events-none absolute inset-0 z-40 bg-white/80" />
+            <div className="animate-shutter-flash pointer-events-none absolute inset-0 z-40" />
           )}
         </main>
 
@@ -2360,6 +3573,67 @@ export default function App() {
             </div>
           )}
 
+          {/* Real Slow-Mo Speed Selector */}
+          {!hideControls && mode === 'slomo' && !isRecording && (
+            <div className="pointer-events-auto flex items-center justify-center px-1">
+              <div className="liquid-glass flex items-center gap-1 rounded-full p-1">
+                {([
+                  [0.5, '0.5× · 2×'],
+                  [0.25, '0.25× · 4×'],
+                  [0.125, '0.125× · 8×'],
+                ] as const).map(([spd, label]) => {
+                  const active = slomoSpeed === spd;
+                  return (
+                    <button
+                      key={spd}
+                      type="button"
+                      onClick={() => setSlomoSpeed(spd)}
+                      className="liquid-pill-btn rounded-full px-3 py-1 text-[10.5px] font-semibold"
+                      style={
+                        active
+                          ? { backgroundColor: accent.hex, color: accent.onAccent }
+                          : { color: '#e4e4e7' }
+                      }
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Real Time-lapse Speed Selector */}
+          {!hideControls && mode === 'waktu' && !isRecording && (
+            <div className="pointer-events-auto flex items-center justify-center px-1">
+              <div className="liquid-glass flex items-center gap-1 rounded-full p-1">
+                {([
+                  [2, '2× Cepat'],
+                  [4, '4× Cepat'],
+                  [8, '8× Cepat'],
+                  [15, '15× Cepat'],
+                ] as const).map(([spd, label]) => {
+                  const active = timelapseSpeed === spd;
+                  return (
+                    <button
+                      key={spd}
+                      type="button"
+                      onClick={() => setTimelapseSpeed(spd)}
+                      className="liquid-pill-btn rounded-full px-3 py-1 text-[10.5px] font-semibold"
+                      style={
+                        active
+                          ? { backgroundColor: accent.hex, color: accent.onAccent }
+                          : { color: '#e4e4e7' }
+                      }
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Polished Flagship Video Stabilizer Liquid Glass Strip */}
           {!hideControls && isVideo && (
             <div className="pointer-events-auto flex max-w-full items-center justify-center px-1">
@@ -2396,6 +3670,46 @@ export default function App() {
                     >
                       {icon}
                       <span>{stabLabels[sm]}</span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Exclusive 8 Film Filters — ONLY visible & accessible inside XPan camera mode! */}
+          {!hideControls && mode === 'xpan' && (
+            <div className="pointer-events-auto flex w-full max-w-md flex-col items-center gap-1 px-2">
+              <div className="flex w-full items-center justify-center gap-1.5 text-[9.5px] font-semibold tracking-[0.14em] text-amber-200/90 uppercase drop-shadow">
+                <span>Eksklusif XPan · 8 Filter Film</span>
+              </div>
+              <div className="liquid-glass flex max-w-full items-center gap-1.5 overflow-x-auto rounded-full px-2 py-1.5 no-scrollbar">
+                {XPAN_FILM_FILTERS.map((f) => {
+                  const active = activeXpanFilter.id === f.id;
+                  return (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => {
+                        updateSettings({ activeXpanFilterId: f.id });
+                        notify(f.id === 'xpan_normal' ? 'XPan: Asli' : `Film: ${f.name}`);
+                      }}
+                      className="liquid-pill-btn flex shrink-0 items-center gap-1.5 rounded-full px-2.5 py-1 text-[10px] font-semibold whitespace-nowrap"
+                      style={
+                        active
+                          ? {
+                              backgroundColor: accent.hex,
+                              color: accent.onAccent,
+                              boxShadow: '0 2px 10px rgba(0,0,0,0.32)',
+                            }
+                          : { color: '#f4f4f5', backgroundColor: 'rgba(255,255,255,0.06)' }
+                      }
+                    >
+                      <span
+                        className="h-3 w-3 shrink-0 rounded-full ring-1 ring-white/35"
+                        style={{ background: f.swatch }}
+                      />
+                      <span>{f.shortName}</span>
                     </button>
                   );
                 })}
@@ -2466,14 +3780,14 @@ export default function App() {
             <button
               type="button"
               onClick={handleShutter}
-              disabled={isCapturing || !camera.isLiveCamera}
+              disabled={isCapturing || isProcessingVideo || !camera.isLiveCamera}
               className="liquid-shutter-ring relative flex h-[78px] w-[78px] items-center justify-center rounded-full p-1 disabled:opacity-70"
               style={{
                 boxShadow: `0 0 0 2.5px ${isVideo ? '#ef4444' : accent.hex}, 0 12px 32px rgba(0,0,0,0.42)`,
               }}
               aria-label={isVideo ? 'Record video' : 'Take photo'}
             >
-              {(isCapturing || liveRecProgress) && (
+              {(isCapturing || liveRecProgress || isProcessingVideo) && (
                 <span
                   className="pointer-events-none absolute inset-0 rounded-full border-2 animate-live-pulse"
                   style={{ borderColor: accent.hex }}
@@ -2496,35 +3810,91 @@ export default function App() {
               )}
             </button>
 
-            <button
-              type="button"
-              onClick={() => {
-                setGalleryInitialId(null);
-                setGalleryOpen(true);
-              }}
-              className="liquid-glass relative h-12 w-12 overflow-hidden rounded-2xl p-0.5"
-              aria-label={t.gallery.title}
-            >
-              {latestMedia ? (
-                <div className="relative h-full w-full overflow-hidden rounded-[13px]">
-                  <img
-                    src={latestMedia.dataUrl}
-                    alt="Latest capture"
-                    className="h-full w-full object-cover"
-                    referrerPolicy="no-referrer"
-                  />
-                  {latestMedia.type === 'live' && (
-                    <span className="absolute right-0.5 bottom-0.5 rounded bg-black/75 px-1 text-[8px] font-bold text-white">
-                      LIVE
-                    </span>
-                  )}
-                </div>
-              ) : (
-                <div className="flex h-full w-full items-center justify-center text-white/85">
-                  <Camera className="h-5 w-5" />
+            <div className="relative flex h-12 w-12 items-center justify-center [contain:layout_style]">
+              <button
+                type="button"
+                onClick={() => {
+                  setGalleryInitialId(null);
+                  setGalleryOpen(true);
+                }}
+                className="liquid-glass relative h-12 w-12 overflow-hidden rounded-2xl p-0.5"
+                aria-label={t.gallery.title}
+              >
+                {latestMedia ? (
+                  <div
+                    className={`relative h-full w-full transform-gpu overflow-hidden rounded-[13px] transition-transform duration-150 ${
+                      albumRingPhase === 'closing'
+                        ? 'animate-album-thumb-pop'
+                        : isCapturing || liveRecProgress || isProcessingVideo || albumRingPhase === 'spinning'
+                          ? 'scale-[0.9]'
+                          : ''
+                    }`}
+                  >
+                    <img
+                      src={latestMedia.dataUrl}
+                      alt="Latest capture"
+                      decoding="async"
+                      className="h-full w-full object-cover"
+                      referrerPolicy="no-referrer"
+                    />
+                    {latestMedia.type === 'live' && (
+                      <span className="absolute right-0.5 bottom-0.5 rounded bg-black/75 px-1 text-[8px] font-bold text-white">
+                        LIVE
+                      </span>
+                    )}
+                  </div>
+                ) : (
+                  <div className="flex h-full w-full items-center justify-center text-white/85">
+                    <Camera className="h-5 w-5" />
+                  </div>
+                )}
+              </button>
+
+              {(isCapturing || liveRecProgress || isProcessingVideo || albumRingPhase !== 'idle') && (
+                <div className="pointer-events-none absolute top-1/2 left-1/2 z-20 h-[62px] w-[62px] -translate-x-1/2 -translate-y-1/2">
+                  <svg
+                    key={albumRingPhase === 'closing' ? `close_${albumRingSeq}` : `spin_${albumRingSeq}`}
+                    viewBox="0 0 64 64"
+                    className={`h-full w-full ${albumRingPhase === 'closing' ? '' : 'animate-album-blue-spin'}`}
+                    aria-hidden="true"
+                  >
+                    <circle
+                      cx="32"
+                      cy="32"
+                      r="28"
+                      fill="none"
+                      stroke="rgba(147, 197, 253, 0.3)"
+                      strokeWidth="3.8"
+                    />
+                    {albumRingPhase === 'closing' ? (
+                      <circle
+                        cx="32"
+                        cy="32"
+                        r="28"
+                        fill="none"
+                        stroke="#60a5fa"
+                        strokeWidth="4"
+                        strokeLinecap="round"
+                        transform="rotate(-90 32 32)"
+                        className="animate-album-blue-fill"
+                      />
+                    ) : (
+                      <circle
+                        cx="32"
+                        cy="32"
+                        r="28"
+                        fill="none"
+                        stroke="#60a5fa"
+                        strokeWidth="4"
+                        strokeLinecap="round"
+                        strokeDasharray="96 80"
+                        transform="rotate(-90 32 32)"
+                      />
+                    )}
+                  </svg>
                 </div>
               )}
-            </button>
+            </div>
           </div>
         </footer>
       </div>
@@ -2542,6 +3912,12 @@ export default function App() {
           xmlConfigs={xmlConfigs}
           hardwareInfo={camera.hardwareInfo}
           isLiveCamera={camera.isLiveCamera}
+          micPermission={micPermission}
+          onRequestMicPermission={() => void handleRequestMicPermission()}
+          albumFolderName={albumFolderName}
+          folderPickerSupported={folderPickerSupported}
+          onConnectAlbumFolder={() => void handleConnectAlbumFolder()}
+          onDisconnectAlbumFolder={() => void handleDisconnectAlbumFolder()}
           onChangeTab={setStudioTab}
           onClose={() => {}}
           onUpdateSettings={updateSettings}
@@ -2578,6 +3954,12 @@ export default function App() {
         xmlConfigs={xmlConfigs}
         hardwareInfo={camera.hardwareInfo}
         isLiveCamera={camera.isLiveCamera}
+        micPermission={micPermission}
+        onRequestMicPermission={() => void handleRequestMicPermission()}
+        albumFolderName={albumFolderName}
+        folderPickerSupported={folderPickerSupported}
+        onConnectAlbumFolder={() => void handleConnectAlbumFolder()}
+        onDisconnectAlbumFolder={() => void handleDisconnectAlbumFolder()}
         onChangeTab={setStudioTab}
         onClose={() => setDrawerOpen(false)}
         onUpdateSettings={updateSettings}
@@ -2604,9 +3986,12 @@ export default function App() {
         }
       />
 
-      {/* Soft Warm Live Flash Overlay */}
-      {softFlashLit && (
-        <div className="pointer-events-none fixed inset-0 z-50 bg-amber-50/45 transition-opacity duration-75" />
+      {/* Full warm-white screen fill flash used when device has no hardware LED torch */}
+      {softFlashLit && !camera.torchSupported && (
+        <div
+          className="void-screen-flash-ring fixed inset-0 z-50"
+          style={{ opacity: Math.max(0.12, Math.min(1, settings.flashBrightness / 100)) }}
+        />
       )}
 
       {/* Full-Screen Gallery & Smooth 30fps Live Photo / Video Viewer */}
@@ -2620,8 +4005,23 @@ export default function App() {
         onClose={() => setGalleryOpen(false)}
         onToggleFavorite={handleToggleFavorite}
         onDelete={handleDeleteMedia}
+        onDeleteMany={handleDeleteManyMedia}
         onSaveEditedCopy={handleSaveEditedCopy}
         onNotify={notify}
+        autoSaveToGallery={settings.autoSaveToGallery}
+        onToggleAutoSaveToGallery={() => {
+          const next = !settings.autoSaveToGallery;
+          updateSettings({ autoSaveToGallery: next });
+          notify(
+            settings.language === 'id'
+              ? next
+                ? 'Auto simpan ke Galeri HP: ON'
+                : 'Auto simpan ke Galeri HP: OFF'
+              : next
+                ? 'Auto-save to gallery: ON'
+                : 'Auto-save to gallery: OFF'
+          );
+        }}
       />
 
       {/* Welcome & Developer Notice Modal (Alfaaa1300) */}

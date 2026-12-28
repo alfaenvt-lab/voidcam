@@ -7,6 +7,24 @@ import {
 } from './languages';
 import { LANG_PACKS_50 } from './translations50';
 
+function formatAppVersion(): string {
+  try {
+    const raw =
+      typeof __APP_VERSION__ === 'string' && __APP_VERSION__.trim()
+        ? __APP_VERSION__.trim()
+        : '5.8.0';
+    const parts = raw.split('.');
+    if (parts.length === 3 && parts[2] === '0') {
+      return `${parts[0]}.${parts[1]}`;
+    }
+    return raw;
+  } catch {
+    return '5.8';
+  }
+}
+
+export const APP_VERSION = formatAppVersion();
+
 export const MODE_LABELS: Record<'id' | 'en', Record<CameraMode, string>> = {
   id: {
     slomo: 'Slo-Mo',
@@ -72,9 +90,9 @@ export const TEXT = {
     developerLabel: 'Developer',
     developerName: 'Alfaaa1300',
     welcomeTitle: 'Voidcam',
-    welcomeVersion: 'Edisi Studio 5.1',
+    welcomeVersion: `Edisi Studio ${APP_VERSION}`,
     welcomeBody:
-      'Terima kasih sudah menggunakan Voidcam. Saat dibuka semua fitur dimulai mati seperti kamera bawaan murni — silakan aktifkan dan atur LUT (.cube tersimpan permanen), XPan (65:24), stabilizer video (EIS, Super, Gyro, Kunci Horizontal & Kunci 360°), watermark, serta tombol volume shutter sesuai kebutuhan.',
+      'Terima kasih sudah menggunakan Voidcam. Izinkan akses kamera dan mikrofon agar foto, video, sinematik, selang waktu, dan Foto Live dapat merekam gambar serta suara dengan lancar. Atur LUT (.cube tersimpan permanen), XPan (65:24), stabilizer video, watermark, dan tombol volume shutter sesuai kebutuhan.',
     understand: 'Mengerti',
       tabs: {
         camera: 'Kamera',
@@ -199,7 +217,7 @@ export const TEXT = {
       watermarkHint: 'Tampilkan nama Voidcam & model perangkat kamu di hasil foto.',
       deviceNameLabel: 'Nama Perangkat (Opsional)',
       volumeShutter: 'Tombol Volume untuk Foto',
-      volumeShutterHint: 'Tekan tombol Volume Atas/Bawah untuk memotret atau mulai/henti rekam video (jika didukung browser/WebView).',
+      volumeShutterHint: 'Tekan tombol Volume Atas/Bawah fisik (saat didukung APK/Bluetooth) atau ketuk tombol tipis di tepi kiri layar untuk memotret & rekam video.',
       grid: 'Kisi Komposisi',
       level: 'Waterpass Level',
       levelPrecision: 'Presisi Level',
@@ -268,9 +286,9 @@ export const TEXT = {
     developerLabel: 'Developer',
     developerName: 'Alfaaa1300',
     welcomeTitle: 'Voidcam',
-    welcomeVersion: 'Studio Edition 5.1',
+    welcomeVersion: `Studio Edition ${APP_VERSION}`,
     welcomeBody:
-      'Thank you for using Voidcam. Every feature starts OFF like a clean stock camera — customize saved .cube LUTs, XPan (65:24), video stabilizers (EIS, Super, Gyro, Horizon Lock & 360° Lock), watermark, and volume-button shutter however you like.',
+      'Thank you for using Voidcam. Please allow camera and microphone access so photos, video, cinematic, time-lapse, and Live Photos record smoothly with sound. Customize saved .cube LUTs, XPan (65:24), video stabilizers, watermark, and volume-button shutter however you like.',
     understand: 'Got it',
     tabs: {
       camera: 'Camera',

@@ -102,17 +102,19 @@ export function downsampleCubeLut(cube: CubeLutData, targetSize = 17): CubeLutDa
  * Strips UTF-8 BOM, supports scientific notation, CRLF, comments, and auto-downsamples large tables.
  */
 export function parseCubeLut(rawText: string, fallbackName: string): CubeLutData {
-  const cleanedText = rawText.replace(/^\uFEFF/, '');
+  const cleanedText = rawText.replace(/^\uFEFF/, '').replace(/\u0000/g, '');
   const lines = cleanedText.split(/\r?\n/);
   let size = 0;
-  let title = fallbackName.replace(/\.(cube|txt)$/i, '');
+  let title = fallbackName.replace(/\.(cube|txt|lut)$/i, '');
   let domainMin: [number, number, number] = [0, 0, 0];
   let domainMax: [number, number, number] = [1, 1, 1];
   const values: number[] = [];
 
   for (const rawLine of lines) {
-    const line = rawLine.trim();
-    if (!line || line.startsWith('#')) continue;
+    // Strip inline # comments and trim whitespace
+    const hashIdx = rawLine.indexOf('#');
+    const line = (hashIdx >= 0 ? rawLine.slice(0, hashIdx) : rawLine).trim();
+    if (!line) continue;
     const upper = line.toUpperCase();
 
     if (upper.startsWith('TITLE')) {
@@ -122,7 +124,7 @@ export function parseCubeLut(rawText: string, fallbackName: string): CubeLutData
     }
 
     if (upper.startsWith('LUT_3D_SIZE')) {
-      const parts = line.split(/\s+/);
+      const parts = line.split(/[\s=:]+/);
       const parsedSize = parseInt(parts[1], 10);
       if (!Number.isNaN(parsedSize) && parsedSize >= 2 && parsedSize <= 129) {
         size = parsedSize;
@@ -135,7 +137,7 @@ export function parseCubeLut(rawText: string, fallbackName: string): CubeLutData
     }
 
     if (upper.startsWith('DOMAIN_MIN')) {
-      const parts = line.split(/\s+/).slice(1).map(Number);
+      const parts = line.split(/[\s,=:]+/).slice(1).map(Number);
       if (parts.length === 3 && parts.every((n) => Number.isFinite(n))) {
         domainMin = [parts[0], parts[1], parts[2]];
       }
@@ -143,7 +145,7 @@ export function parseCubeLut(rawText: string, fallbackName: string): CubeLutData
     }
 
     if (upper.startsWith('DOMAIN_MAX')) {
-      const parts = line.split(/\s+/).slice(1).map(Number);
+      const parts = line.split(/[\s,=:]+/).slice(1).map(Number);
       if (parts.length === 3 && parts.every((n) => Number.isFinite(n))) {
         domainMax = [parts[0], parts[1], parts[2]];
       }
@@ -153,8 +155,11 @@ export function parseCubeLut(rawText: string, fallbackName: string): CubeLutData
     // Skip metadata keywords
     if (/^[A-Z_]+/.test(line)) continue;
 
-    // Support space, tab, or comma separated triplets
-    const nums = line.split(/[\s,]+/).map(Number);
+    // Support space, tab, comma, or semicolon separated triplets (including scientific notation)
+    const nums = line
+      .split(/[\s,;]+/)
+      .filter(Boolean)
+      .map(Number);
     if (
       nums.length >= 3 &&
       Number.isFinite(nums[0]) &&
@@ -214,6 +219,37 @@ export function buildCubeSwatchGradient(cube: CubeLutData): string {
     return `rgb(${rr}, ${gg}, ${bb})`;
   };
   return `linear-gradient(135deg, ${sample(0.92, 0.72, 0.45)} 0%, ${sample(0.35, 0.58, 0.65)} 55%, ${sample(0.12, 0.14, 0.22)} 100%)`;
+}
+
+/**
+ * Derive an approximate ToneSettings profile from a 3D .cube LUT so even non-WebGL
+ * CSS fallback previews & captures show a faithful color grade matching the cube.
+ */
+export function deriveCubeApproxTone(cube: CubeLutData): Partial<ToneSettings> {
+  const mid = sampleCubeTrilinear(cube, 0.5, 0.5, 0.5);
+  const sh = sampleCubeTrilinear(cube, 0.2, 0.2, 0.2);
+  const hi = sampleCubeTrilinear(cube, 0.8, 0.8, 0.8);
+  const red = sampleCubeTrilinear(cube, 0.85, 0.25, 0.25);
+  const green = sampleCubeTrilinear(cube, 0.25, 0.85, 0.25);
+  const blue = sampleCubeTrilinear(cube, 0.25, 0.25, 0.85);
+
+  const luma = (c: [number, number, number]) => 0.299 * c[0] + 0.587 * c[1] + 0.114 * c[2];
+  const clamp = (v: number, lo: number, hiV: number) => Math.min(hiV, Math.max(lo, v));
+
+  const warmth = clamp(Math.round((mid[0] - mid[2]) * 120), -45, 45);
+  const tint = clamp(Math.round((((mid[0] + mid[2]) * 0.5) - mid[1]) * 120), -35, 35);
+  const contrast = clamp(Math.round(((luma(hi) - luma(sh)) - 0.6) * 140), -40, 45);
+  const satDiff =
+    ((red[0] - (red[1] + red[2]) * 0.5) +
+      (green[1] - (green[0] + green[2]) * 0.5) +
+      (blue[2] - (blue[0] + blue[1]) * 0.5)) /
+      3 -
+    0.6;
+  const saturation = clamp(Math.round(satDiff * 140), -90, 60);
+  const shadows = clamp(Math.round((luma(sh) - 0.2) * 140), -40, 40);
+  const highlights = clamp(Math.round((luma(hi) - 0.8) * 140), -40, 40);
+
+  return { warmth, tint, contrast, saturation, shadows, highlights };
 }
 
 /**

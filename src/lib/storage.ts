@@ -7,8 +7,10 @@ import {
 
 import { GcamXmlConfig } from './xmlConfig';
 
-const SETTINGS_KEY = 'voidcam_settings_v6';
+const SETTINGS_KEY = 'voidcam_settings_v8';
 const LEGACY_SETTINGS_KEYS = [
+  'voidcam_settings_v7',
+  'voidcam_settings_v6',
   'voidcam_settings_v5',
   'voidcam_settings_v4',
   'voidcam_settings_v3',
@@ -77,14 +79,15 @@ export function loadSettings(): CameraSettings {
     if (!raw) return DEFAULT_SETTINGS;
     const parsed = JSON.parse(raw) as Partial<CameraSettings>;
 
-    const glassOpacity = Math.min(
-      0.88,
-      Math.max(0.04, parsed.glassOpacity ?? DEFAULT_SETTINGS.glassOpacity)
-    );
-    const glassBlur = Math.min(
-      48,
-      Math.max(0, parsed.glassBlur ?? DEFAULT_SETTINGS.glassBlur)
-    );
+    const migratedFromLegacy = !currentRaw;
+    const isPreV7 =
+      migratedFromLegacy && !localStorage.getItem('voidcam_settings_v7');
+    const glassOpacity = isPreV7
+      ? DEFAULT_SETTINGS.glassOpacity
+      : Math.min(0.88, Math.max(0.04, parsed.glassOpacity ?? DEFAULT_SETTINGS.glassOpacity));
+    const glassBlur = isPreV7
+      ? DEFAULT_SETTINGS.glassBlur
+      : Math.min(16, Math.max(4, parsed.glassBlur ?? DEFAULT_SETTINGS.glassBlur));
     const savedLive = parsed.livePhoto ?? DEFAULT_SETTINGS.livePhoto;
 
     return {
@@ -108,6 +111,7 @@ export function loadSettings(): CameraSettings {
       showFocalBar: parsed.showFocalBar ?? DEFAULT_SETTINGS.showFocalBar,
       shutterSound: parsed.shutterSound ?? DEFAULT_SETTINGS.shutterSound,
       volumeShutter: parsed.volumeShutter ?? DEFAULT_SETTINGS.volumeShutter,
+      showSideShutter: parsed.showSideShutter ?? DEFAULT_SETTINGS.showSideShutter,
       liteMode: parsed.liteMode ?? DEFAULT_SETTINGS.liteMode,
       previewFpsCap: parsed.previewFpsCap ?? DEFAULT_SETTINGS.previewFpsCap,
       previewQuality: parsed.previewQuality ?? DEFAULT_SETTINGS.previewQuality,
@@ -123,6 +127,35 @@ export function loadSettings(): CameraSettings {
         parsed.watermarkCustomLocation ?? DEFAULT_SETTINGS.watermarkCustomLocation,
       watermarkGlassAlpha:
         parsed.watermarkGlassAlpha ?? DEFAULT_SETTINGS.watermarkGlassAlpha,
+      watermarkScale:
+        typeof parsed.watermarkScale === 'number'
+          ? Math.max(50, Math.min(200, parsed.watermarkScale))
+          : DEFAULT_SETTINGS.watermarkScale,
+      flashBrightness:
+        typeof parsed.flashBrightness === 'number'
+          ? Math.max(10, Math.min(100, parsed.flashBrightness))
+          : DEFAULT_SETTINGS.flashBrightness,
+      flashSpeed:
+        typeof parsed.flashSpeed === 'number'
+          ? Math.max(0.4, Math.min(3.0, parsed.flashSpeed))
+          : DEFAULT_SETTINGS.flashSpeed,
+      livePhotoSound:
+        typeof parsed.livePhotoSound === 'boolean'
+          ? parsed.livePhotoSound
+          : DEFAULT_SETTINGS.livePhotoSound,
+      autoSaveToGallery:
+        typeof parsed.autoSaveToGallery === 'boolean'
+          ? parsed.autoSaveToGallery
+          : DEFAULT_SETTINGS.autoSaveToGallery,
+      mirrorSelfie: parsed.mirrorSelfie ?? DEFAULT_SETTINGS.mirrorSelfie,
+      burstCount:
+        parsed.burstCount === 3 || parsed.burstCount === 5
+          ? parsed.burstCount
+          : 1,
+      aeLock: parsed.aeLock ?? DEFAULT_SETTINGS.aeLock,
+      focusPeaking: parsed.focusPeaking ?? DEFAULT_SETTINGS.focusPeaking,
+      activeXpanFilterId:
+        parsed.activeXpanFilterId || DEFAULT_SETTINGS.activeXpanFilterId,
       // Persist ALL active features (LUT, XML, HDR, LOG, Live Photo, Stabilizer, Bokeh, Watermark, Tone, etc.):
       activeLutId: parsed.activeLutId || 'original',
       lutIntensity: parsed.lutIntensity ?? DEFAULT_SETTINGS.lutIntensity,
@@ -135,13 +168,18 @@ export function loadSettings(): CameraSettings {
       viewfinderStyle: parsed.viewfinderStyle ?? DEFAULT_SETTINGS.viewfinderStyle,
       hdrPlus: parsed.hdrPlus ?? DEFAULT_SETTINGS.hdrPlus,
       aiHdrBoost: parsed.aiHdrBoost ?? DEFAULT_SETTINGS.aiHdrBoost,
+      iphone18Hdr: migratedFromLegacy
+        ? DEFAULT_SETTINGS.iphone18Hdr
+        : (parsed.iphone18Hdr ?? DEFAULT_SETTINGS.iphone18Hdr),
       logProfile: parsed.logProfile ?? DEFAULT_SETTINGS.logProfile,
       livePhoto: savedLive,
       matchFrameLive: savedLive ? (parsed.matchFrameLive ?? true) : false,
       liveDuration: parsed.liveDuration ?? DEFAULT_SETTINGS.liveDuration,
       showWatermark: parsed.showWatermark ?? DEFAULT_SETTINGS.showWatermark,
       highlightDim: parsed.highlightDim ?? DEFAULT_SETTINGS.highlightDim,
-      sharpness: parsed.sharpness ?? DEFAULT_SETTINGS.sharpness,
+      sharpness: migratedFromLegacy
+        ? DEFAULT_SETTINGS.sharpness
+        : (parsed.sharpness ?? DEFAULT_SETTINGS.sharpness),
       halation: parsed.halation ?? DEFAULT_SETTINGS.halation,
       fade: parsed.fade ?? DEFAULT_SETTINGS.fade,
       cinematicBokeh: parsed.cinematicBokeh ?? DEFAULT_SETTINGS.cinematicBokeh,

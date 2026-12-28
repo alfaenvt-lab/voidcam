@@ -28,14 +28,20 @@ import {
   CheckCircle2,
   Smartphone,
   Zap,
+  Mic,
+  MicOff,
+  FolderCheck,
+  FolderPlus,
+  Unlink,
 } from 'lucide-react';
 import { getStabilizerLabels, getTexts } from '../lib/i18n';
 import { getLanguageMeta, SUPPORTED_LANGUAGES } from '../lib/languages';
 import {
   buildCubeSwatchGradient,
+  deriveCubeApproxTone,
   parseCubeLut,
 } from '../lib/lutEngine';
-import { WATERMARK_TEMPLATES } from '../lib/mediaCapture';
+import { MicPermissionState, WATERMARK_TEMPLATES } from '../lib/mediaCapture';
 import { PWAInstallButton } from './PWAInstallButton';
 import { GcamXmlConfig, parseGcamXmlConfig } from '../lib/xmlConfig';
 import {
@@ -73,6 +79,12 @@ interface StudioDrawerProps {
   xmlConfigs: GcamXmlConfig[];
   hardwareInfo: ZoomHardwareInfo;
   isLiveCamera: boolean;
+  micPermission?: MicPermissionState;
+  onRequestMicPermission?: () => void;
+  albumFolderName?: string | null;
+  folderPickerSupported?: boolean;
+  onConnectAlbumFolder?: () => void;
+  onDisconnectAlbumFolder?: () => void;
   onChangeTab: (tab: StudioTab) => void;
   onClose: () => void;
   onUpdateSettings: (patch: Partial<CameraSettings>) => void;
@@ -99,6 +111,12 @@ export const StudioDrawer: React.FC<StudioDrawerProps> = ({
   xmlConfigs,
   hardwareInfo,
   isLiveCamera,
+  micPermission = 'unknown',
+  onRequestMicPermission,
+  albumFolderName = null,
+  folderPickerSupported = false,
+  onConnectAlbumFolder,
+  onDisconnectAlbumFolder,
   onChangeTab,
   onClose,
   onUpdateSettings,
@@ -124,6 +142,15 @@ export const StudioDrawer: React.FC<StudioDrawerProps> = ({
   const [langQuery, setLangQuery] = useState('');
   const [isHoldingCompare, setIsHoldingCompare] = useState(false);
   const [isDetectingGps, setIsDetectingGps] = useState(false);
+  const [infoSubTab, setInfoSubTab] = useState<'update' | 'about'>('update');
+  const [showCubePaste, setShowCubePaste] = useState(false);
+  const [cubePasteName, setCubePasteName] = useState('');
+  const [cubePasteText, setCubePasteText] = useState('');
+  const [showXmlPaste, setShowXmlPaste] = useState(false);
+  const [xmlPasteName, setXmlPasteName] = useState('');
+  const [xmlPasteText, setXmlPasteText] = useState('');
+  const cubeInputId = `voidcam-cube-input-${variant}`;
+  const xmlInputId = `voidcam-xml-input-${variant}`;
   const [zoomDraft, setZoomDraft] = useState<string[]>(() =>
     settings.customZoomPresets.map((n) => n.toString())
   );
@@ -139,18 +166,36 @@ export const StudioDrawer: React.FC<StudioDrawerProps> = ({
 
   if (variant === 'sheet' && !open) return null;
 
-  const handleCubeFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
-    if (!file) return;
+  const readFileTextSafe = (file: File): Promise<string> => {
+    if (typeof file.text === 'function') {
+      return file.text().catch(
+        () =>
+          new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+            reader.onerror = () => reject(reader.error || new Error('File read failed'));
+            reader.readAsText(file);
+          })
+      );
+    }
+    return new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(typeof reader.result === 'string' ? reader.result : '');
+      reader.onerror = () => reject(reader.error || new Error('File read failed'));
+      reader.readAsText(file);
+    });
+  };
+
+  const importCubeText = (rawText: string, fileName: string): boolean => {
     try {
-      const text = await file.text();
-      const cube = parseCubeLut(text, file.name);
+      if (!rawText.trim()) throw new Error('File kosong');
+      const cube = parseCubeLut(rawText, fileName || 'Custom_LUT.cube');
       const newLut: LutPreset = {
         id: `cube_${Date.now()}`,
-        name: cube.title.slice(0, 24),
+        name: cube.title.slice(0, 24) || 'Custom LUT',
         category: 'cube',
         cssFilter: 'none',
+        tone: deriveCubeApproxTone(cube),
         cubeData: cube,
         swatchGradient: buildCubeSwatchGradient(cube),
         createdAt: Date.now(),
@@ -158,26 +203,66 @@ export const StudioDrawer: React.FC<StudioDrawerProps> = ({
       onImportLut(newLut);
       onUpdateSettings({ activeLutId: newLut.id, lutIntensity: 100 });
       onNotify(`${t.lut.importedOk}: ${newLut.name}`);
+      return true;
     } catch (err) {
-      const msg = err instanceof Error && err.message.includes('1D')
+      const rawMsg = err instanceof Error ? err.message : '';
+      const msg = rawMsg.includes('1D')
         ? (settings.language === 'id' ? 'Hanya mendukung LUT 3D (.cube)' : 'Only 3D .cube LUTs are supported')
-        : t.lut.importedErr;
+        : rawMsg.includes('kosong')
+          ? (settings.language === 'id' ? 'Data .cube kosong / gagal dibaca' : 'Empty or unreadable .cube data')
+          : t.lut.importedErr;
       onNotify(msg);
+      return false;
+    }
+  };
+
+  const importXmlText = (rawText: string, fileName: string): boolean => {
+    try {
+      if (!rawText.trim()) throw new Error('File kosong');
+      const parsed = parseGcamXmlConfig(rawText, fileName || 'GCam_Config.xml');
+      onImportXml(parsed);
+      onUpdateSettings({ activeXmlId: parsed.id, xmlIntensity: 100 });
+      onNotify(`${t.ui.xmlSaved}: ${parsed.name}`);
+      return true;
+    } catch {
+      onNotify(
+        settings.language === 'id'
+          ? 'File / teks .xml GCam tidak valid'
+          : 'Invalid / unreadable GCam .xml file'
+      );
+      return false;
+    }
+  };
+
+  const handleCubeFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const inputEl = e.currentTarget;
+    const file = inputEl.files?.[0];
+    if (!file) return;
+    try {
+      const text = await readFileTextSafe(file);
+      importCubeText(text, file.name);
+    } catch {
+      onNotify(t.lut.importedErr);
+    } finally {
+      inputEl.value = '';
     }
   };
 
   const handleXmlFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    e.target.value = '';
+    const inputEl = e.currentTarget;
+    const file = inputEl.files?.[0];
     if (!file) return;
     try {
-      const text = await file.text();
-      const parsed = parseGcamXmlConfig(text, file.name);
-      onImportXml(parsed);
-      onUpdateSettings({ activeXmlId: parsed.id, xmlIntensity: 100 });
-      onNotify(`${t.ui.xmlSaved}: ${parsed.name}`);
+      const text = await readFileTextSafe(file);
+      importXmlText(text, file.name);
     } catch {
-      onNotify(settings.language === 'id' ? 'File .xml GCam tidak valid / tidak terbaca' : 'Invalid / unreadable GCam .xml file');
+      onNotify(
+        settings.language === 'id'
+          ? 'File .xml GCam tidak valid / tidak terbaca'
+          : 'Invalid / unreadable GCam .xml file'
+      );
+    } finally {
+      inputEl.value = '';
     }
   };
 
@@ -374,9 +459,11 @@ export const StudioDrawer: React.FC<StudioDrawerProps> = ({
       logProfile: false,
       hdrPlus: false,
       aiHdrBoost: false,
+      iphone18Hdr: false,
       showLevel: false,
       shutterSound: DEFAULT_SETTINGS.shutterSound,
       volumeShutter: DEFAULT_SETTINGS.volumeShutter,
+      showSideShutter: DEFAULT_SETTINGS.showSideShutter,
     });
     if (isVideo) {
       onVideoFormatChange(DEFAULT_SETTINGS.videoResSize, DEFAULT_SETTINGS.videoFps);
@@ -641,17 +728,122 @@ export const StudioDrawer: React.FC<StudioDrawerProps> = ({
                     ))}
                   </div>
                   <p className="mt-1.5 text-[11px] text-zinc-400">
-                    {t.settings.flashSoftHint}
+                    Flash memakai LED kamera asli agar layar tidak buram atau berkedip.
                   </p>
+                  {/* Flash Brightness Control (10% - 100%) */}
+                  {settings.flashMode !== 'off' && (
+                    <div className="mt-3 rounded-2xl bg-white/[0.06] p-3">
+                      <div className="mb-1.5 flex items-center justify-between text-xs">
+                        <span className="font-medium text-white">Kecerahan Flash</span>
+                        <span className="font-mono-num font-semibold" style={{ color: accent.hex }}>
+                          {settings.flashBrightness}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={10}
+                        max={100}
+                        step={5}
+                        value={settings.flashBrightness}
+                        onChange={(e) =>
+                          onUpdateSettings({ flashBrightness: Number(e.target.value) })
+                        }
+                        className="void-slider w-full"
+                        aria-label="Kecerahan Flash"
+                      />
+                      <div className="mt-2 grid grid-cols-4 gap-1">
+                        {([25, 50, 75, 100] as const).map((pct) => {
+                          const active = settings.flashBrightness === pct;
+                          return (
+                            <button
+                              key={pct}
+                              type="button"
+                              onClick={() => onUpdateSettings({ flashBrightness: pct })}
+                              className="liquid-pill-btn font-mono-num min-h-[30px] rounded-lg text-[10px] font-semibold"
+                              style={
+                                active
+                                  ? { backgroundColor: accent.hex, color: accent.onAccent }
+                                  : { backgroundColor: 'rgba(255,255,255,0.09)', color: '#e4e4e7' }
+                              }
+                            >
+                              {pct}%
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {/* Flash Speed Control (0.4x slow - 3.0x fast, saved permanently) */}
+                      <div className="mt-3.5 border-t border-white/10 pt-3">
+                        <div className="mb-1.5 flex items-center justify-between text-xs">
+                          <span className="font-medium text-white">Kecepatan Flash</span>
+                          <span className="font-mono-num font-semibold" style={{ color: accent.hex }}>
+                            {settings.flashSpeed.toFixed(1)}×{' '}
+                            <span className="text-[10px] font-medium text-zinc-300">
+                              {settings.flashSpeed <= 0.7
+                                ? 'Lambat'
+                                : settings.flashSpeed <= 1.25
+                                  ? 'Normal'
+                                  : settings.flashSpeed <= 2.2
+                                    ? 'Cepat'
+                                    : 'Kilat'}
+                            </span>
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={0.4}
+                          max={3.0}
+                          step={0.1}
+                          value={settings.flashSpeed}
+                          onChange={(e) =>
+                            onUpdateSettings({ flashSpeed: Number(e.target.value) })
+                          }
+                          className="void-slider w-full"
+                          aria-label="Kecepatan Flash"
+                        />
+                        <div className="mt-2 grid grid-cols-4 gap-1">
+                          {([
+                            [0.5, 'Lambat'],
+                            [1.0, 'Normal'],
+                            [2.0, 'Cepat'],
+                            [3.0, 'Kilat'],
+                          ] as const).map(([spd, lbl]) => {
+                            const active = Math.abs(settings.flashSpeed - spd) < 0.05;
+                            return (
+                              <button
+                                key={spd}
+                                type="button"
+                                onClick={() => {
+                                  onUpdateSettings({ flashSpeed: spd });
+                                  onNotify(`Kecepatan flash: ${spd.toFixed(1)}× (${lbl})`);
+                                }}
+                                className="liquid-pill-btn min-h-[30px] rounded-lg text-[10px] font-semibold"
+                                style={
+                                  active
+                                    ? { backgroundColor: accent.hex, color: accent.onAccent }
+                                    : { backgroundColor: 'rgba(255,255,255,0.09)', color: '#e4e4e7' }
+                                }
+                              >
+                                {lbl}
+                              </button>
+                            );
+                          })}
+                        </div>
+                        <p className="mt-1.5 text-[10px] text-zinc-400">
+                          Tersimpan permanen walau aplikasi ditutup.
+                        </p>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
-                <div className="grid grid-cols-2 gap-3">
+                <div className="space-y-3">
                   <div>
                     <div className="mb-2 flex items-center justify-between text-xs font-medium text-zinc-300">
                       <span>{t.settings.timer}</span>
                       {renderResetBtn(() => onUpdateSettings({ timerSec: 0 }))}
                     </div>
-                    <div className="grid grid-cols-3 gap-1">
+                    <div className="grid grid-cols-3 gap-1.5">
                       {([0, 3, 10] as const).map((sec) => (
                         <button
                           key={sec}
@@ -677,8 +869,8 @@ export const StudioDrawer: React.FC<StudioDrawerProps> = ({
                         onUpdateSettings({ liveDuration: DEFAULT_SETTINGS.liveDuration })
                       )}
                     </div>
-                    <div className="grid grid-cols-3 gap-1">
-                      {([1.2, 1.8, 2.4] as LiveDuration[]).map((d) => (
+                    <div className="grid grid-cols-5 gap-1.5">
+                      {([2.0, 3.0, 4.0, 5.0, 6.0] as LiveDuration[]).map((d) => (
                         <button
                           key={d}
                           type="button"
@@ -840,6 +1032,161 @@ export const StudioDrawer: React.FC<StudioDrawerProps> = ({
                   onUpdateSettings({ livePhoto: next, matchFrameLive: next });
                   onNotify(next ? 'Foto Live 30fps: Aktif' : 'Foto Live 30fps: Mati');
                 })}
+              {!isVideo &&
+                renderToggleRow(
+                  settings.language === 'id' ? 'Suara Foto Live' : 'Live Photo Audio',
+                  settings.livePhotoSound,
+                  () => {
+                    const next = !settings.livePhotoSound;
+                    onUpdateSettings({ livePhotoSound: next });
+                    onNotify(
+                      settings.language === 'id'
+                        ? next
+                          ? 'Suara Foto Live: Nyala'
+                          : 'Suara Foto Live: Bisu'
+                        : next
+                          ? 'Live Photo Audio: ON'
+                          : 'Live Photo Audio: Muted'
+                    );
+                  },
+                  settings.language === 'id'
+                    ? 'Rekam suara mikrofon saat mengambil Foto Live'
+                    : 'Record microphone audio with Live Photos'
+                )}
+              {onRequestMicPermission && (
+                <div className="flex items-center justify-between gap-3 py-3">
+                  <div className="flex items-start gap-2.5">
+                    {micPermission === 'granted' ? (
+                      <Mic className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+                    ) : micPermission === 'denied' ? (
+                      <MicOff className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                    ) : (
+                      <Mic className="mt-0.5 h-4 w-4 shrink-0 text-zinc-400" />
+                    )}
+                    <div>
+                      <div className="text-xs font-semibold text-white">
+                        {settings.language === 'id' ? 'Izin Mikrofon' : 'Microphone Permission'}
+                      </div>
+                      <div className="text-[10px] text-zinc-400">
+                        {micPermission === 'granted'
+                          ? settings.language === 'id'
+                            ? 'Aktif — video & Foto Live siap merekam suara'
+                            : 'Granted — video & Live Photos ready with audio'
+                          : micPermission === 'denied'
+                            ? settings.language === 'id'
+                              ? 'Ditolak — aktifkan di Pengaturan HP / browser'
+                              : 'Denied — enable in device or browser settings'
+                            : settings.language === 'id'
+                              ? 'Wajib diizinkan agar suara terekam di APK & web'
+                              : 'Required for audio recording in APK & web'}
+                      </div>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onRequestMicPermission}
+                    className="shrink-0 rounded-xl px-3 py-1.5 text-[11px] font-semibold transition-transform active:scale-95"
+                    style={
+                      micPermission === 'granted'
+                        ? {
+                            backgroundColor: 'rgba(16,185,129,0.18)',
+                            color: '#6ee7b7',
+                          }
+                        : {
+                            backgroundColor: accent.hex,
+                            color: accent.onAccent,
+                          }
+                    }
+                  >
+                    {micPermission === 'granted'
+                      ? settings.language === 'id'
+                        ? 'Aktif'
+                        : 'Active'
+                      : settings.language === 'id'
+                        ? 'Izinkan'
+                        : 'Allow'}
+                  </button>
+                </div>
+              )}
+              {renderToggleRow(
+                settings.language === 'id'
+                  ? 'Simpan Otomatis ke Galeri HP'
+                  : 'Auto-Save to Device Gallery',
+                settings.autoSaveToGallery,
+                () => {
+                  const next = !settings.autoSaveToGallery;
+                  onUpdateSettings({ autoSaveToGallery: next });
+                  onNotify(
+                    settings.language === 'id'
+                      ? next
+                        ? 'Auto-simpan ke Galeri HP: Aktif'
+                        : 'Auto-simpan ke Galeri HP: Mati'
+                      : next
+                        ? 'Auto-save to gallery: ON'
+                        : 'Auto-save to gallery: OFF'
+                  );
+                },
+                settings.language === 'id'
+                  ? 'Otomatis simpan foto, Foto Live, dan video ke galeri HP / folder Voidcam'
+                  : 'Automatically save photos, Live Photos, and videos to device gallery'
+              )}
+              {folderPickerSupported && onConnectAlbumFolder && (
+                <div className="flex items-center justify-between gap-3 py-3">
+                  <div className="flex items-start gap-2.5">
+                    {albumFolderName ? (
+                      <FolderCheck className="mt-0.5 h-4 w-4 shrink-0 text-emerald-400" />
+                    ) : (
+                      <FolderPlus className="mt-0.5 h-4 w-4 shrink-0 text-zinc-400" />
+                    )}
+                    <div>
+                      <div className="text-xs font-semibold text-white">
+                        {settings.language === 'id' ? 'Folder Album Voidcam' : 'Voidcam Album Folder'}
+                      </div>
+                      <div className="text-[10px] text-zinc-400">
+                        {albumFolderName
+                          ? settings.language === 'id'
+                            ? `Terhubung ke "${albumFolderName}" (simpan langsung)`
+                            : `Connected to "${albumFolderName}"`
+                          : settings.language === 'id'
+                            ? 'Pilih folder DCIM/Voidcam agar langsung masuk album tanpa unduh manual'
+                            : 'Pick a DCIM/Voidcam folder for direct album saving'}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={onConnectAlbumFolder}
+                      className="rounded-xl px-2.5 py-1.5 text-[11px] font-semibold transition-transform active:scale-95"
+                      style={{
+                        backgroundColor: albumFolderName
+                          ? 'rgba(16,185,129,0.18)'
+                          : accent.hex,
+                        color: albumFolderName ? '#6ee7b7' : accent.onAccent,
+                      }}
+                    >
+                      {albumFolderName
+                        ? settings.language === 'id'
+                          ? 'Ganti'
+                          : 'Change'
+                        : settings.language === 'id'
+                          ? 'Hubungkan'
+                          : 'Connect'}
+                    </button>
+                    {albumFolderName && onDisconnectAlbumFolder && (
+                      <button
+                        type="button"
+                        onClick={onDisconnectAlbumFolder}
+                        className="rounded-xl bg-white/10 p-1.5 text-zinc-300 transition-transform active:scale-95"
+                        title={settings.language === 'id' ? 'Putuskan folder' : 'Disconnect folder'}
+                        aria-label="Disconnect album folder"
+                      >
+                        <Unlink className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              )}
               {renderToggleRow(t.ui.logAllCam, settings.logProfile, () =>
                 onUpdateSettings({ logProfile: !settings.logProfile })
               )}
@@ -851,6 +1198,14 @@ export const StudioDrawer: React.FC<StudioDrawerProps> = ({
                 settings.aiHdrBoost,
                 () => onUpdateSettings({ aiHdrBoost: !settings.aiHdrBoost }),
                 t.lut.hdrBoostHint
+              )}
+              {renderToggleRow(
+                'HDR GCam iPhone 18',
+                settings.iphone18Hdr,
+                () => onUpdateSettings({ iphone18Hdr: !settings.iphone18Hdr }),
+                settings.language === 'id'
+                  ? 'Smart HDR ala iPhone 18 × GCam — highlight halus, bayangan jernih & tajam di semua kamera dan akhir Foto Live'
+                  : 'iPhone 18 × GCam Smart HDR — silky highlights, clean shadows & crisp detail across all cameras and Live Photo finale'
               )}
               {renderToggleRow(t.settings.level, settings.showLevel, () =>
                 onUpdateSettings({ showLevel: !settings.showLevel })
@@ -864,6 +1219,66 @@ export const StudioDrawer: React.FC<StudioDrawerProps> = ({
                 () => onUpdateSettings({ volumeShutter: !settings.volumeShutter }),
                 t.settings.volumeShutterHint
               )}
+              {renderToggleRow(
+                'Tombol Volume di Samping Layar',
+                settings.showSideShutter,
+                () => onUpdateSettings({ showSideShutter: !settings.showSideShutter }),
+                'Tampilkan atau sembunyikan tombol foto tipis di sisi kiri layar kapan saja'
+              )}
+
+              {/* 4 New Recommended Pro Camera Features */}
+              <div className="mt-2 rounded-2xl border border-white/12 bg-white/[0.04] p-3 space-y-2.5">
+                <div className="text-[11px] font-bold tracking-wide text-white">
+                  Fitur Pro Baru
+                </div>
+                {renderToggleRow(
+                  'Mirror Kamera Depan',
+                  settings.mirrorSelfie,
+                  () => onUpdateSettings({ mirrorSelfie: !settings.mirrorSelfie }),
+                  'Balik hasil foto selfie seperti cermin atau biarkan asli'
+                )}
+                {renderToggleRow(
+                  'Kunci Eksposur (AE Lock)',
+                  settings.aeLock,
+                  () => onUpdateSettings({ aeLock: !settings.aeLock }),
+                  'Kunci kecerahan sensor agar tidak naik-turun saat kamera digeser'
+                )}
+                {renderToggleRow(
+                  'Fokus Peaking',
+                  settings.focusPeaking,
+                  () => onUpdateSettings({ focusPeaking: !settings.focusPeaking }),
+                  'Tandai garis tepi objek yang paling tajam dengan sorotan emas'
+                )}
+                <div className="pt-1">
+                  <div className="mb-1.5 flex items-center justify-between text-xs font-medium text-zinc-200">
+                    <span>Burst Foto Cepat</span>
+                    <span className="font-mono-num text-[11px]" style={{ color: accent.hex }}>
+                      {settings.burstCount === 1 ? '1 foto' : `${settings.burstCount} foto beruntun`}
+                    </span>
+                  </div>
+                  <div className="grid grid-cols-3 gap-1.5">
+                    {([
+                      [1, 'Normal (1×)'],
+                      [3, 'Burst 3×'],
+                      [5, 'Burst 5×'],
+                    ] as const).map(([count, label]) => (
+                      <button
+                        key={count}
+                        type="button"
+                        onClick={() => onUpdateSettings({ burstCount: count })}
+                        className="liquid-pill-btn min-h-[36px] rounded-xl text-[11px] font-semibold"
+                        style={
+                          settings.burstCount === count
+                            ? { backgroundColor: accent.hex, color: accent.onAccent }
+                            : { backgroundColor: 'rgba(255,255,255,0.09)', color: '#e4e4e7' }
+                        }
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
         )}
@@ -891,22 +1306,73 @@ export const StudioDrawer: React.FC<StudioDrawerProps> = ({
                 )}
                 <button
                   type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="liquid-pill-btn flex min-h-[38px] items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold"
+                  onClick={() => setShowCubePaste((v) => !v)}
+                  className="liquid-pill-btn flex min-h-[38px] items-center rounded-xl bg-white/10 px-2.5 py-2 text-[11px] font-semibold text-zinc-100"
+                >
+                  Tempel
+                </button>
+                <label
+                  htmlFor={cubeInputId}
+                  className="liquid-pill-btn flex min-h-[38px] cursor-pointer items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold select-none"
                   style={{ backgroundColor: accent.hex, color: accent.onAccent }}
                 >
                   <Upload className="h-3.5 w-3.5" />
                   {t.lut.importCube}
-                </button>
+                </label>
               </div>
               <input
+                id={cubeInputId}
                 ref={fileInputRef}
                 type="file"
-                accept=".cube,.txt,text/plain,application/octet-stream,*/*"
                 onChange={handleCubeFile}
-                className="hidden"
+                className="sr-only"
               />
             </div>
+
+            {showCubePaste && (
+              <div className="space-y-2 rounded-2xl border border-white/15 bg-white/[0.06] p-3">
+                <input
+                  type="text"
+                  value={cubePasteName}
+                  onChange={(e) => setCubePasteName(e.target.value)}
+                  placeholder="Nama LUT (opsional)"
+                  className="w-full rounded-xl bg-black/35 px-3 py-2 text-xs text-white placeholder:text-zinc-500 outline-none"
+                />
+                <textarea
+                  value={cubePasteText}
+                  onChange={(e) => setCubePasteText(e.target.value)}
+                  placeholder="Tempel isi file .cube 3D di sini..."
+                  rows={3}
+                  className="w-full rounded-xl bg-black/35 px-3 py-2 font-mono text-[11px] text-white placeholder:text-zinc-500 outline-none"
+                />
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowCubePaste(false);
+                      setCubePasteText('');
+                    }}
+                    className="rounded-lg bg-white/10 px-3 py-1.5 text-[11px] font-semibold text-zinc-200"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (importCubeText(cubePasteText, `${cubePasteName.trim() || 'LUT_Paste'}.cube`)) {
+                        setShowCubePaste(false);
+                        setCubePasteText('');
+                        setCubePasteName('');
+                      }
+                    }}
+                    className="rounded-lg px-3 py-1.5 text-[11px] font-semibold"
+                    style={{ backgroundColor: accent.hex, color: accent.onAccent }}
+                  >
+                    Pasang LUT
+                  </button>
+                </div>
+              </div>
+            )}
 
             {settings.activeLutId !== 'original' && (
               <div className="flex items-center justify-between gap-2 rounded-2xl border border-white/15 bg-white/[0.08] px-3 py-2">
@@ -1111,7 +1577,12 @@ export const StudioDrawer: React.FC<StudioDrawerProps> = ({
                           onUpdateSettings({ activeLutId: 'original' });
                           onNotify('LUT dimatikan — kamera asli');
                         } else {
-                          onUpdateSettings({ activeLutId: lut.id });
+                          onUpdateSettings({
+                            activeLutId: lut.id,
+                            ...(lut.id !== 'original' && settings.lutIntensity <= 0
+                              ? { lutIntensity: 100 }
+                              : {}),
+                          });
                           onNotify(
                             lut.id === 'original'
                               ? 'LUT dimatikan — kamera asli'
@@ -1753,11 +2224,20 @@ export const StudioDrawer: React.FC<StudioDrawerProps> = ({
                 const previewMetaLine = previewMeta.join(' · ');
                 const tpl = settings.watermarkTemplate || 'liquid_glass';
                 const glassA = Math.min(0.72, Math.max(0.12, settings.watermarkGlassAlpha ?? 0.28));
+                const previewScale = Math.max(0.55, Math.min(1.45, (settings.watermarkScale || 100) / 100));
 
                 return (
                   <div className="space-y-3 pt-1">
                     {/* Compact Live Template Preview */}
-                    <div className="relative overflow-hidden rounded-xl border border-white/15 bg-gradient-to-br from-slate-800 via-zinc-900 to-amber-950/60 p-2.5">
+                    <div className="relative flex min-h-[104px] flex-col items-center justify-end overflow-hidden rounded-xl border border-white/15 bg-gradient-to-br from-slate-800 via-zinc-900 to-purple-950/60 p-2.5">
+                      <div
+                        className="transition-all duration-150 ease-out"
+                        style={{
+                          width: previewScale > 1 ? `${(100 / previewScale).toFixed(2)}%` : '100%',
+                          transform: `scale(${previewScale})`,
+                          transformOrigin: 'center bottom',
+                        }}
+                      >
                       {tpl === 'polaroid' || tpl === 'leica_bar' ? (
                         <div className="space-y-1.5">
                           <div className="h-9 rounded-md bg-gradient-to-r from-sky-900/50 via-zinc-700/40 to-amber-700/40" />
@@ -1881,6 +2361,7 @@ export const StudioDrawer: React.FC<StudioDrawerProps> = ({
                           </div>
                         </div>
                       )}
+                      </div>
                     </div>
 
                     {/* 7 Template Selector Grid */}
@@ -1908,6 +2389,45 @@ export const StudioDrawer: React.FC<StudioDrawerProps> = ({
                             </button>
                           );
                         })}
+                      </div>
+                    </div>
+
+                    {/* Watermark Size Control (50% - 200%) */}
+                    <div>
+                      <div className="mb-1 flex items-center justify-between text-[11px] text-zinc-300">
+                        <span>Ukuran Watermark</span>
+                        <span className="font-mono-num font-semibold" style={{ color: accent.hex }}>
+                          {settings.watermarkScale}%
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={50}
+                        max={200}
+                        step={5}
+                        value={settings.watermarkScale}
+                        onChange={(e) =>
+                          onUpdateSettings({ watermarkScale: Number(e.target.value) })
+                        }
+                        className="void-slider w-full"
+                        aria-label="Ukuran Watermark"
+                      />
+                      <div className="mt-1.5 grid grid-cols-5 gap-1">
+                        {([70, 100, 130, 160, 200] as const).map((pct) => (
+                          <button
+                            key={pct}
+                            type="button"
+                            onClick={() => onUpdateSettings({ watermarkScale: pct })}
+                            className="liquid-pill-btn font-mono-num min-h-[30px] rounded-lg text-[10px] font-semibold"
+                            style={
+                              settings.watermarkScale === pct
+                                ? { backgroundColor: accent.hex, color: accent.onAccent }
+                                : { backgroundColor: 'rgba(255,255,255,0.09)', color: '#e4e4e7' }
+                            }
+                          >
+                            {pct}%
+                          </button>
+                        ))}
                       </div>
                     </div>
 
@@ -2307,23 +2827,76 @@ export const StudioDrawer: React.FC<StudioDrawerProps> = ({
               <p className="text-xs leading-relaxed text-zinc-300">
                 {t.ui.xmlTitle} · <span className="font-semibold text-white">LUT + XML</span>
               </p>
-              <button
-                type="button"
-                onClick={() => xmlInputRef.current?.click()}
-                className="liquid-pill-btn flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold whitespace-nowrap"
-                style={{ backgroundColor: accent.hex, color: accent.onAccent }}
-              >
-                <Upload className="h-3.5 w-3.5" />
-                {t.ui.xmlImport}
-              </button>
+              <div className="flex shrink-0 items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setShowXmlPaste((v) => !v)}
+                  className="liquid-pill-btn flex min-h-[38px] items-center rounded-xl bg-white/10 px-2.5 py-2 text-[11px] font-semibold text-zinc-100"
+                >
+                  Tempel
+                </button>
+                <label
+                  htmlFor={xmlInputId}
+                  className="liquid-pill-btn flex min-h-[38px] shrink-0 cursor-pointer items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold whitespace-nowrap select-none"
+                  style={{ backgroundColor: accent.hex, color: accent.onAccent }}
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  {t.ui.xmlImport}
+                </label>
+              </div>
               <input
+                id={xmlInputId}
                 ref={xmlInputRef}
                 type="file"
-                accept=".xml,text/xml,application/xml,*/*"
                 onChange={handleXmlFile}
-                className="hidden"
+                className="sr-only"
               />
             </div>
+
+            {showXmlPaste && (
+              <div className="space-y-2 rounded-2xl border border-white/15 bg-white/[0.06] p-3">
+                <input
+                  type="text"
+                  value={xmlPasteName}
+                  onChange={(e) => setXmlPasteName(e.target.value)}
+                  placeholder="Nama XML (opsional, misal LMC Leica)"
+                  className="w-full rounded-xl bg-black/35 px-3 py-2 text-xs text-white placeholder:text-zinc-500 outline-none"
+                />
+                <textarea
+                  value={xmlPasteText}
+                  onChange={(e) => setXmlPasteText(e.target.value)}
+                  placeholder="Tempel isi file .xml GCam di sini..."
+                  rows={3}
+                  className="w-full rounded-xl bg-black/35 px-3 py-2 font-mono text-[11px] text-white placeholder:text-zinc-500 outline-none"
+                />
+                <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowXmlPaste(false);
+                      setXmlPasteText('');
+                    }}
+                    className="rounded-lg bg-white/10 px-3 py-1.5 text-[11px] font-semibold text-zinc-200"
+                  >
+                    Batal
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (importXmlText(xmlPasteText, `${xmlPasteName.trim() || 'GCam_Paste'}.xml`)) {
+                        setShowXmlPaste(false);
+                        setXmlPasteText('');
+                        setXmlPasteName('');
+                      }
+                    }}
+                    className="rounded-lg px-3 py-1.5 text-[11px] font-semibold"
+                    style={{ backgroundColor: accent.hex, color: accent.onAccent }}
+                  >
+                    Pasang XML
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* Active Stack Status (LUT + XML together!) */}
             <div className="rounded-2xl bg-white/[0.06] p-3 text-xs">
@@ -2416,7 +2989,12 @@ export const StudioDrawer: React.FC<StudioDrawerProps> = ({
                           type="button"
                           onClick={() => {
                             const nextId = active ? null : xml.id;
-                            onUpdateSettings({ activeXmlId: nextId });
+                            onUpdateSettings({
+                              activeXmlId: nextId,
+                              ...(nextId && settings.xmlIntensity <= 0
+                                ? { xmlIntensity: 100 }
+                                : {}),
+                            });
                             onNotify(
                               nextId ? `XML aktif: ${xml.name}` : 'XML dimatikan'
                             );
@@ -2502,7 +3080,7 @@ export const StudioDrawer: React.FC<StudioDrawerProps> = ({
                       className="rounded-full px-2 py-0.5 font-mono-num text-[10px] font-bold"
                       style={{ backgroundColor: accent.hex, color: accent.onAccent }}
                     >
-                      v2.8
+                      v5.8
                     </span>
                   </div>
                   <div className="mt-0.5 text-[11px] text-zinc-300">
@@ -2520,134 +3098,256 @@ export const StudioDrawer: React.FC<StudioDrawerProps> = ({
               </button>
             </div>
 
-            {/* Install App (PWA / Home Screen) Card */}
-            <PWAInstallButton
-              variant="card"
-              accentHex={accent.hex}
-              accentText={accent.onAccent}
-            />
-
-            {/* Update Notice Banner */}
-            <div
-              className="rounded-2xl border border-white/15 p-3.5"
-              style={{
-                background: `linear-gradient(135deg, ${accent.soft}, rgba(255,255,255,0.04))`,
-              }}
-            >
-              <div className="flex items-center gap-2 text-xs font-bold text-white">
-                <Bell className="h-3.5 w-3.5" style={{ color: accent.hex }} />
-                <span>Pemberitahuan Update Terbaru</span>
-              </div>
-              <p className="mt-1 text-[11px] leading-relaxed text-zinc-200">
-                Pembaruan besar untuk kualitas bokeh optik, stabilisasi video 360° lurus &amp; halus seperti gimbal, serta 7 template watermark Liquid Glass.
-              </p>
+            {/* Dedicated Sub-Room Switcher: Update vs Tentang */}
+            <div className="grid grid-cols-2 gap-1 rounded-xl bg-black/30 p-1">
+              <button
+                type="button"
+                onClick={() => setInfoSubTab('update')}
+                className="rounded-lg py-1.5 text-xs font-semibold transition-colors"
+                style={
+                  infoSubTab === 'update'
+                    ? { backgroundColor: accent.hex, color: accent.onAccent }
+                    : { color: '#d4d4d8' }
+                }
+              >
+                Update &amp; Perangkat
+              </button>
+              <button
+                type="button"
+                onClick={() => setInfoSubTab('about')}
+                className="rounded-lg py-1.5 text-xs font-semibold transition-colors"
+                style={
+                  infoSubTab === 'about'
+                    ? { backgroundColor: accent.hex, color: accent.onAccent }
+                    : { color: '#d4d4d8' }
+                }
+              >
+                Tentang Voidcam
+              </button>
             </div>
 
-            {/* Changelog List */}
-            <div className="space-y-2.5 rounded-2xl bg-white/[0.06] p-3.5">
-              <div className="flex items-center gap-1.5 border-b border-white/8 pb-2 text-[11px] font-semibold text-zinc-200">
-                <Zap className="h-3.5 w-3.5" style={{ color: accent.hex }} />
-                <span>Daftar Pembaruan (v2.8)</span>
-              </div>
+            {infoSubTab === 'about' ? (
+              <div className="animate-menu-in space-y-3">
+                <div className="rounded-2xl border border-white/12 bg-white/[0.06] p-3.5">
+                  <p className="text-[12px] leading-relaxed text-zinc-100">
+                    Selamat datang di <span className="font-semibold text-white">Voidcam Camera</span>, aplikasi kamera yang dikembangkan untuk menghadirkan pengalaman fotografi dan videografi dalam satu aplikasi.
+                  </p>
+                </div>
 
-              {([
-                {
-                  badge: 'BARU',
-                  title: 'Bokeh Optik Alami + Fokus Sentuh',
-                  desc: 'Blur halus 20-titik ala lensa bioskop (tidak lagi di 1 titik sempit). Ketuk layar di mode Sinematik atau Potret untuk pindah area fokus tajam.',
-                },
-                {
-                  badge: 'UPGRADE',
-                  title: 'Stabilizer 360° & Gimbal Lurus Halus',
-                  desc: 'Pakai sensor gravitasi ganda tanpa macet di 90°. Layar tetap lurus saat dipegang normal, otomatis berputar penuh 360° saat HP diputar, dan gerakan kamera lebih mulus.',
-                },
-                {
-                  badge: 'BARU',
-                  title: 'Menu Info & Pemberitahuan Update',
-                  desc: 'Pusat informasi resmi Voidcam di sebelah menu XML untuk memantau pembaruan fitur dan status kamera perangkat.',
-                },
-                {
-                  badge: 'v2.7',
-                  title: '7 Template Watermark Liquid Glass',
-                  desc: 'Liquid Glass Pill, Dual Glass, Editorial, Cinema Strip, Polaroid, Minimal, dan 35mm Stamp dengan pilihan Jam, Lokasi/GPS & Hari.',
-                },
-                {
-                  badge: 'v2.7',
-                  title: 'Galeri Voidcam & Stabilizer Video',
-                  desc: 'Tombol hasil foto langsung membuka grid Galeri Voidcam terlebih dahulu. Video goyang bisa distabilkan ulang (Halus / Kuat / Ekstra) langsung dari galeri.',
-                },
-                {
-                  badge: 'v2.7',
-                  title: 'Mode Performa & Foto Live 2.4s',
-                  desc: 'Tambahan Target FPS Preview & Mode Hemat Animasi. Foto Live tetap ON selama aplikasi dibuka dan otomatis kembali OFF saat aplikasi ditutup.',
-                },
-                {
-                  badge: 'v2.6',
-                  title: 'HDR+ Tajam, 50 Bahasa & LUT + XML',
-                  desc: 'HDR+ kontras jernih (tidak pucat), anti-blur gerak, 50 bahasa lengkap, serta LUT (.cube) dan config GCam (.xml) tersimpan permanen.',
-                },
-              ] as const).map((entry) => (
-                <div
-                  key={entry.title}
-                  className="flex items-start gap-2.5 border-b border-white/6 pb-2.5 last:border-b-0 last:pb-0"
-                >
-                  <CheckCircle2
-                    className="mt-0.5 h-3.5 w-3.5 shrink-0"
-                    style={{ color: accent.hex }}
-                  />
-                  <div className="min-w-0 flex-1">
-                    <div className="flex flex-wrap items-center gap-1.5">
-                      <span className="text-xs font-semibold text-white">
-                        {entry.title}
-                      </span>
-                      <span className="rounded-full bg-white/10 px-1.5 py-0.5 font-mono-num text-[9px] font-semibold text-zinc-200">
-                        {entry.badge}
-                      </span>
+                <div className="rounded-2xl bg-white/[0.06] p-3.5">
+                  <div className="mb-2.5 flex items-center gap-1.5 border-b border-white/8 pb-2 text-[11px] font-semibold text-zinc-200">
+                    <Info className="h-3.5 w-3.5" style={{ color: accent.hex }} />
+                    <span>Informasi Aplikasi</span>
+                  </div>
+                  <div className="divide-y divide-white/[0.06] text-[11px]">
+                    {[
+                      { label: 'Nama Aplikasi', value: 'Voidcam Camera' },
+                      { label: 'Versi', value: 'V5.8' },
+                      { label: 'Developer', value: 'Alfaaa1300' },
+                      { label: 'Tanggal Rilis', value: '29 Desember 2026' },
+                      { label: 'Status', value: 'Public Release' },
+                    ].map((row) => (
+                      <div
+                        key={row.label}
+                        className="flex items-center justify-between gap-3 py-2"
+                      >
+                        <span className="text-zinc-400">{row.label}</span>
+                        <span className="text-right font-semibold text-white">
+                          {row.value}
+                        </span>
+                      </div>
+                    ))}
+                    <div className="pt-2">
+                      <div className="text-zinc-400">Kompatibilitas</div>
+                      <div className="mt-0.5 leading-relaxed font-medium text-white">
+                        Dirancang untuk mendukung berbagai perangkat Android.
+                      </div>
                     </div>
-                    <p className="mt-0.5 text-[11px] leading-relaxed text-zinc-300">
-                      {entry.desc}
-                    </p>
                   </div>
                 </div>
-              ))}
-            </div>
 
-            {/* Hardware & Camera Summary */}
-            <div className="space-y-2 rounded-2xl bg-white/[0.06] p-3.5">
-              <div className="flex items-center gap-1.5 border-b border-white/8 pb-2 text-[11px] font-semibold text-zinc-200">
-                <Smartphone className="h-3.5 w-3.5" style={{ color: accent.hex }} />
-                <span>Info Perangkat</span>
-              </div>
-              <div className="grid grid-cols-2 gap-2 text-[11px]">
-                <div className="rounded-xl bg-black/25 px-2.5 py-2">
-                  <div className="text-[10px] text-zinc-400">Perangkat</div>
-                  <div className="mt-0.5 truncate font-semibold text-white">
-                    {detectedDeviceName}
+                <div className="rounded-2xl bg-white/[0.06] p-3.5">
+                  <div className="mb-2 flex items-center gap-1.5 border-b border-white/8 pb-2 text-[11px] font-semibold text-zinc-200">
+                    <Smartphone className="h-3.5 w-3.5" style={{ color: accent.hex }} />
+                    <span>Tentang Developer</span>
                   </div>
-                </div>
-                <div className="rounded-xl bg-black/25 px-2.5 py-2">
-                  <div className="text-[10px] text-zinc-400">Status Kamera</div>
-                  <div className="mt-0.5 font-semibold text-white">
-                    {isLiveCamera ? 'Aktif (Sensor Asli)' : 'Menunggu Izin'}
-                  </div>
-                </div>
-                <div className="rounded-xl bg-black/25 px-2.5 py-2">
-                  <div className="text-[10px] text-zinc-400">Resolusi Sensor</div>
-                  <div className="mt-0.5 font-mono-num font-semibold text-white">
-                    {hardwareInfo.actualWidth > 0
-                      ? `${hardwareInfo.actualWidth}×${hardwareInfo.actualHeight}`
-                      : 'Otomatis'}
-                  </div>
-                </div>
-                <div className="rounded-xl bg-black/25 px-2.5 py-2">
-                  <div className="text-[10px] text-zinc-400">Frame Rate / Lensa</div>
-                  <div className="mt-0.5 font-mono-num font-semibold text-white">
-                    {hardwareInfo.actualFps > 0 ? `${hardwareInfo.actualFps} fps` : '—'} ·{' '}
-                    {hardwareInfo.rearCameraCount}B/{hardwareInfo.frontCameraCount}D
-                  </div>
+                  <p className="text-[11px] leading-relaxed text-zinc-200">
+                    Voidcam dikembangkan oleh <span className="font-semibold text-white">Alfaaa1300</span>, dengan tujuan menghadirkan aplikasi kamera yang praktis, menarik, dan dapat digunakan oleh banyak pengguna Android.
+                  </p>
                 </div>
               </div>
-            </div>
+            ) : (
+              <>
+                {/* Install App (PWA / Home Screen) Card */}
+                <PWAInstallButton
+                  variant="card"
+                  accentHex={accent.hex}
+                  accentText={accent.onAccent}
+                />
+
+                {/* Update Notice Banner */}
+                <div
+                  className="rounded-2xl border border-white/15 p-3.5"
+                  style={{
+                    background: `linear-gradient(135deg, ${accent.soft}, rgba(255,255,255,0.04))`,
+                  }}
+                >
+                  <div className="flex items-center gap-2 text-xs font-bold text-white">
+                    <Bell className="h-3.5 w-3.5" style={{ color: accent.hex }} />
+                    <span>Pemberitahuan Update Terbaru</span>
+                  </div>
+                  <p className="mt-1 text-[11px] leading-relaxed text-zinc-200">
+                    Pembaruan besar untuk kualitas bokeh optik, stabilisasi video 360° lurus &amp; halus seperti gimbal, serta 7 template watermark Liquid Glass.
+                  </p>
+                </div>
+
+                {/* Changelog List */}
+                <div className="space-y-2.5 rounded-2xl bg-white/[0.06] p-3.5">
+                  <div className="flex items-center gap-1.5 border-b border-white/8 pb-2 text-[11px] font-semibold text-zinc-200">
+                    <Zap className="h-3.5 w-3.5" style={{ color: accent.hex }} />
+                    <span>Daftar Pembaruan (v5.8)</span>
+                  </div>
+
+                  {([
+                    {
+                      badge: 'v5.8',
+                      title: 'Mesin Ringan Anti-Delay & Anti-Crash APK',
+                      desc: 'Optimasi memori canvas, perlindungan pemulihan layar otomatis, simpan pengaturan tanpa patah-patah, dan mode tempel teks langsung untuk impor LUT/XML di APK.',
+                    },
+                    {
+                      badge: 'v5.8',
+                      title: 'HDR GCam iPhone 18 & Ketajaman 100%',
+                      desc: 'Mode HDR sinematik natural untuk semua kamera dan akhir foto Live, dengan ketajaman otomatis 100% saat masuk aplikasi.',
+                    },
+                    {
+                      badge: 'BARU',
+                      title: 'Bokeh Optik Alami + Fokus Sentuh',
+                      desc: 'Blur halus 20-titik ala lensa bioskop (tidak lagi di 1 titik sempit). Ketuk layar di mode Sinematik atau Potret untuk pindah area fokus tajam.',
+                    },
+                    {
+                      badge: 'UPGRADE',
+                      title: 'Stabilizer 360° & Gimbal Lurus Halus',
+                      desc: 'Pakai sensor gravitasi ganda tanpa macet di 90°. Layar tetap lurus saat dipegang normal, otomatis berputar penuh 360° saat HP diputar, dan gerakan kamera lebih mulus.',
+                    },
+                    {
+                      badge: 'BARU',
+                      title: 'Menu Info & Pemberitahuan Update',
+                      desc: 'Pusat informasi resmi Voidcam di sebelah menu XML untuk memantau pembaruan fitur dan status kamera perangkat.',
+                    },
+                    {
+                      badge: 'v2.7',
+                      title: '7 Template Watermark Liquid Glass',
+                      desc: 'Liquid Glass Pill, Dual Glass, Editorial, Cinema Strip, Polaroid, Minimal, dan 35mm Stamp dengan pilihan Jam, Lokasi/GPS & Hari.',
+                    },
+                    {
+                      badge: 'v2.7',
+                      title: 'Galeri Voidcam & Stabilizer Video',
+                      desc: 'Tombol hasil foto langsung membuka grid Galeri Voidcam terlebih dahulu. Video goyang bisa distabilkan ulang (Halus / Kuat / Ekstra) langsung dari galeri.',
+                    },
+                    {
+                      badge: 'v2.7',
+                      title: 'Mode Performa & Foto Live 2.4s',
+                      desc: 'Tambahan Target FPS Preview & Mode Hemat Animasi. Foto Live tetap ON selama aplikasi dibuka dan otomatis kembali OFF saat aplikasi ditutup.',
+                    },
+                    {
+                      badge: 'v2.6',
+                      title: 'HDR+ Tajam, 50 Bahasa & LUT + XML',
+                      desc: 'HDR+ kontras jernih (tidak pucat), anti-blur gerak, 50 bahasa lengkap, serta LUT (.cube) dan config GCam (.xml) tersimpan permanen.',
+                    },
+                  ] as const).map((entry) => (
+                    <div
+                      key={entry.title}
+                      className="flex items-start gap-2.5 border-b border-white/6 pb-2.5 last:border-b-0 last:pb-0"
+                    >
+                      <CheckCircle2
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0"
+                        style={{ color: accent.hex }}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-xs font-semibold text-white">
+                            {entry.title}
+                          </span>
+                          <span className="rounded-full bg-white/10 px-1.5 py-0.5 font-mono-num text-[9px] font-semibold text-zinc-200">
+                            {entry.badge}
+                          </span>
+                        </div>
+                        <p className="mt-0.5 text-[11px] leading-relaxed text-zinc-300">
+                          {entry.desc}
+                        </p>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Hardware & Camera Summary */}
+                <div className="space-y-2 rounded-2xl bg-white/[0.06] p-3.5">
+                  <div className="flex items-center gap-1.5 border-b border-white/8 pb-2 text-[11px] font-semibold text-zinc-200">
+                    <Smartphone className="h-3.5 w-3.5" style={{ color: accent.hex }} />
+                    <span>Info Perangkat</span>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2 text-[11px]">
+                    <div className="rounded-xl bg-black/25 px-2.5 py-2">
+                      <div className="text-[10px] text-zinc-400">Perangkat</div>
+                      <div className="mt-0.5 truncate font-semibold text-white">
+                        {detectedDeviceName}
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-black/25 px-2.5 py-2">
+                      <div className="text-[10px] text-zinc-400">Status Kamera</div>
+                      <div className="mt-0.5 font-semibold text-white">
+                        {isLiveCamera ? 'Aktif (Sensor Asli)' : 'Menunggu Izin'}
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-black/25 px-2.5 py-2">
+                      <div className="text-[10px] text-zinc-400">Status Mikrofon</div>
+                      <div className="mt-0.5 flex items-center justify-between gap-1 font-semibold">
+                        <span
+                          className={
+                            micPermission === 'granted'
+                              ? 'text-emerald-400'
+                              : micPermission === 'denied'
+                                ? 'text-rose-400'
+                                : 'text-amber-300'
+                          }
+                        >
+                          {micPermission === 'granted'
+                            ? 'Diizinkan'
+                            : micPermission === 'denied'
+                              ? 'Ditolak'
+                              : 'Belum Izin'}
+                        </span>
+                        {micPermission !== 'granted' && onRequestMicPermission && (
+                          <button
+                            type="button"
+                            onClick={onRequestMicPermission}
+                            className="rounded-md px-1.5 py-0.5 text-[10px] font-semibold"
+                            style={{ backgroundColor: accent.hex, color: accent.onAccent }}
+                          >
+                            Izinkan
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="rounded-xl bg-black/25 px-2.5 py-2">
+                      <div className="text-[10px] text-zinc-400">Resolusi Sensor</div>
+                      <div className="mt-0.5 font-mono-num font-semibold text-white">
+                        {hardwareInfo.actualWidth > 0
+                          ? `${hardwareInfo.actualWidth}×${hardwareInfo.actualHeight}`
+                          : 'Otomatis'}
+                      </div>
+                    </div>
+                    <div className="col-span-2 rounded-xl bg-black/25 px-2.5 py-2">
+                      <div className="text-[10px] text-zinc-400">Frame Rate / Lensa</div>
+                      <div className="mt-0.5 font-mono-num font-semibold text-white">
+                        {hardwareInfo.actualFps > 0 ? `${hardwareInfo.actualFps} fps` : '—'} ·{' '}
+                        {hardwareInfo.rearCameraCount}B/{hardwareInfo.frontCameraCount}D
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </>
+            )}
           </div>
         )}
       </div>

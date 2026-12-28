@@ -55,7 +55,7 @@ export function parseGcamXmlConfig(
   xmlText: string,
   fileName = 'config.xml'
 ): GcamXmlConfig {
-  const cleaned = xmlText.replace(/^\uFEFF/, '').trim();
+  const cleaned = xmlText.replace(/^\uFEFF/, '').replace(/\u0000/g, '').trim();
   if (!cleaned || (!cleaned.includes('<') && !cleaned.includes('>'))) {
     throw new Error('File XML tidak valid');
   }
@@ -63,51 +63,65 @@ export function parseGcamXmlConfig(
   const kv = new Map<string, number>();
   let detectedKeys = 0;
 
-  // 1. Primary DOMParser extraction for <string>, <int>, <float>, <boolean> entries
+  const storeValue = (rawName: string, rawVal: string) => {
+    const name = rawName.trim().toLowerCase();
+    const v = rawVal.trim().toLowerCase();
+    if (!name || !v || kv.has(name)) return;
+    if (v === 'true') {
+      kv.set(name, 1);
+      detectedKeys++;
+      return;
+    }
+    if (v === 'false') {
+      kv.set(name, 0);
+      detectedKeys++;
+      return;
+    }
+    const num = Number(v);
+    if (Number.isFinite(num)) {
+      kv.set(name, num);
+      detectedKeys++;
+    }
+  };
+
+  // 1. Primary DOMParser extraction for <string>, <int>, <float>, <long>, <boolean>, <entry>, etc.
   try {
     const parser = new DOMParser();
     const doc = parser.parseFromString(cleaned, 'text/xml');
-    const nodes = doc.querySelectorAll('string, int, float, long, boolean, entry');
+    const nodes = doc.querySelectorAll(
+      'string, int, float, long, boolean, entry, item, setting, param, pref, option'
+    );
     nodes.forEach((node) => {
-      const name = (node.getAttribute('name') || node.getAttribute('key') || '').toLowerCase();
+      const name = node.getAttribute('name') || node.getAttribute('key') || '';
       if (!name) return;
       const valAttr = node.getAttribute('value');
-      const rawVal = (valAttr !== null ? valAttr : node.textContent || '').trim();
-      if (!rawVal) return;
-
-      if (rawVal === 'true' || rawVal === '1') {
-        kv.set(name, 1);
-        detectedKeys++;
-        return;
-      }
-      if (rawVal === 'false' || rawVal === '0') {
-        kv.set(name, 0);
-        detectedKeys++;
-        return;
-      }
-      const num = parseFloat(rawVal);
-      if (Number.isFinite(num)) {
-        kv.set(name, num);
-        detectedKeys++;
-      }
+      const rawVal = valAttr !== null ? valAttr : node.textContent || '';
+      storeValue(name, rawVal);
     });
   } catch {
     // Fallback regex extraction handles slightly malformed community XML files
   }
 
-  // 2. Fallback / supplemental regex pass (catches XML with unescaped chars or comments)
-  const attrRegex = /name=["']([^"']+)["'][^>]*?(?:value=["'](-?\d+(?:\.\d+)?)["']|>(-?\d+(?:\.\d+)?)<)/gi;
+  // 2. Fallback / supplemental regex pass (catches XML with unescaped &, comments, or reversed attributes)
+  const attrRegex =
+    /(?:name|key)=["']([^"']+)["'][^>]*?(?:value=["'](true|false|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)["']|>([^<]+)<)/gi;
   let match: RegExpExecArray | null;
   while ((match = attrRegex.exec(cleaned)) !== null) {
-    const key = match[1].toLowerCase();
-    const num = parseFloat(match[2] ?? match[3]);
-    if (Number.isFinite(num) && !kv.has(key)) {
-      kv.set(key, num);
-      detectedKeys++;
-    }
+    storeValue(match[1], match[2] ?? match[3] ?? '');
   }
 
-  if (detectedKeys === 0 && !/<map|<settings|<resources|<config/i.test(cleaned)) {
+  const revAttrRegex =
+    /value=["'](true|false|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)["'][^>]*?(?:name|key)=["']([^"']+)["']/gi;
+  while ((match = revAttrRegex.exec(cleaned)) !== null) {
+    storeValue(match[2], match[1]);
+  }
+
+  if (
+    detectedKeys === 0 &&
+    !/<(map|settings|resources|config|preferences|shared_prefs|gcam|agc|lmc|profile|xml)\b/i.test(
+      cleaned
+    )
+  ) {
     throw new Error('Tidak ditemukan parameter GCam di dalam XML');
   }
 
